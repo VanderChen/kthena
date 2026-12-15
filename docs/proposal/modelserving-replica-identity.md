@@ -130,16 +130,78 @@ and contributes to progress when Ready. When P increases, measure incoming A
 progress against the full Role size and retain B dependencies while B callers
 remain. These choices can change when the next Role starts.
 
+## What other serving controllers do
+
+Three released implementations separate replica identity, revision counts and
+resource availability in different ways.
+
+### RoleBasedGroup v0.9.0 uses revision counts for stateless Role instances
+
+The [RBG migration guide](https://github.com/sgl-project/rbg/blob/v0.9.0/doc/migration-v1alpha1-to-v1alpha2.md#L123-L127)
+recommends the `Stateless` pattern for Deployment workloads that do not need
+stable identities. [RoleInstanceSet defaults to Stateful](https://github.com/sgl-project/rbg/blob/v0.9.0/internal/controller/workloads/roleinstanceset_controller.go#L100-L111).
+Its stateless controller [compares active old and new counts with P and N−P](https://github.com/sgl-project/rbg/blob/v0.9.0/pkg/reconciler/roleinstanceset/statelessmode/sync/helper.go#L110-L153)
+and can [update back toward the current revision](https://github.com/sgl-project/rbg/blob/v0.9.0/pkg/reconciler/roleinstanceset/statelessmode/sync/update.go#L69-L91)
+when the difference is negative.
+
+Apply its [surge and scaling calculation](https://github.com/sgl-project/rbg/blob/v0.9.0/pkg/reconciler/roleinstanceset/statelessmode/sync/helper.go#L155-L207)
+to the last step above. With one healthy A and three healthy B instances,
+N=3, P=0 and no pending deletions, the B deficit is zero. The calculated
+surge drops to zero, leaving one excess A. The [scale-down selection](https://github.com/sgl-project/rbg/blob/v0.9.0/pkg/reconciler/roleinstanceset/statelessmode/sync/scale.go#L344-L372)
+therefore retires A and keeps the three B instances. This is a walkthrough
+of the published code. The Kind traces above are from Kthena.
+
+This is the closest precedent for our **Role** planner. RBG groups all
+non-target revisions together in that calculation. Kthena still needs to
+identify the protected baseline if C supersedes B. The outer
+[RoleBasedGroupSet retains ordinal partitions and surge positions](https://github.com/sgl-project/rbg/blob/v0.9.0/api/workloads/v1alpha2/rolebasedgroupset_types.go#L81-L115).
+
+### LeaderWorkerSet v1.1.0 puts interchangeable groups behind a Deployment
+
+[KEP-898](https://github.com/kubernetes-sigs/lws/blob/v1.1.0/keps/898-group-identity/README.md#L39-L55)
+describes the cost of deleting a healthy high-numbered group while a lower
+one has failed. [LWS PR #987](https://github.com/kubernetes-sigs/lws/pull/987)
+introduced `spec.groupIdentity: Hash`. In [Hash mode](https://github.com/kubernetes-sigs/lws/blob/v1.1.0/site/content/en/docs/concepts/leaderworkerset/group-identity/_index.md#L9-L37),
+a Deployment manages leaders. Workers retain their per-group StatefulSet,
+and a readiness gate makes the leader reflect the health of the whole group.
+`Ordinal` remains the default. Hash mode [rejects a nonzero partition](https://github.com/kubernetes-sigs/lws/blob/v1.1.0/pkg/webhooks/leaderworkerset_webhook.go#L627-L643).
+
+[PR #1050](https://github.com/kubernetes-sigs/lws/pull/1050) addresses a separate
+risk. A replacement leader can exist while its predecessor still holds GPUs.
+The [default PostTermination policy](https://github.com/kubernetes-sigs/lws/blob/v1.1.0/site/content/en/docs/concepts/leaderworkerset/group-identity/_index.md#L42-L61)
+holds back replacement scheduling while old groups drain. Hash mode also offers `Immediate`.
+This distinction matters for the 3 → 2 → 3 case even with fresh IDs.
+
+### NVIDIA Grove v0.2.2-beta1 allows gaps in group indices
+
+[Grove PR #918](https://github.com/ai-dynamo/grove/pull/918) walks through
+the same scale reversal. Of groups 0, 1 and 2, group 1 is unavailable. Scale-in
+selects 1. If demand rebounds during cleanup, the controller allocates 3 and
+retains 0 and 2. A PodCliqueSet [records the reserved indices](https://github.com/ai-dynamo/grove/blob/v0.2.2-beta1/operator/api/core/v1beta1/podcliqueset.go#L115-L136)
+and [counts committed replicas separately](https://github.com/ai-dynamo/grove/blob/v0.2.2-beta1/operator/internal/controller/podcliqueset/components/podcliquesetreplica/scaling.go#L151-L180).
+This lets it select a new ID without promising immediate GPU capacity.
+
+Within a PodClique, [RollingRecreate checks template hashes and Ready counts](https://github.com/ai-dynamo/grove/blob/v0.2.2-beta1/operator/internal/controller/podclique/components/pod/rollingupdate.go#L61-L83).
+It can finish while an old Pod is already terminating. Grove shows that even
+a controller retaining numeric group IDs can drop the requirement that live
+replicas occupy a contiguous range.
+
 ## Is the change worth it?
 
-For interchangeable replicas, yes. The planner can drop hole selection, sparse
+For interchangeable replicas, yes. RBG shows how to calculate a revision split,
+LWS shows how to keep group readiness while replacing leaders, and Grove shows
+why scale-down should be free to leave gaps. Kthena can apply these decisions
+within its existing controller without adding a mode field or a Deployment per Role.
+
+The planner can drop hole selection, sparse
 ordinal boundaries, surge markers and ordinal restoration. The overall controller
 gets a smaller reduction in complexity. It still owns multi-Pod recovery,
 availability accounting and asynchronous writes. Stronger guarantees for
 interrupted group deletion would require separate evidence of the original
 members and a separate design decision.
 
-Before migration, preserve [LeaderWorkerSet identities](../../pkg/model-serving-controller/plugins/lws_labels_plugin.go#L57-L98)
+Before migration, preserve the ordinal names expected by
+[Kthena's existing LWS adapter](../../pkg/model-serving-controller/plugins/lws_labels_plugin.go#L57-L98)
 and replace the [ordinal-based scale selector](../../pkg/model-serving-controller/controller/model_serving_controller.go#L2980-L2995)
 with a way to select one representative entry per SG. Inventory consumers of
 stable hostnames and fixed shards. An unchanged schema cannot make those

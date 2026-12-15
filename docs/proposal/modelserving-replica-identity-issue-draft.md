@@ -47,6 +47,19 @@ the total back to three.
   terminating instance still fill the cap. Starting immediately would require
   allowing four instances to overlap.
 
+### Related work in serving controllers
+
+- **RoleBasedGroup v0.9.0** has a [stateless RoleInstanceSet planner](https://github.com/sgl-project/rbg/blob/v0.9.0/pkg/reconciler/roleinstanceset/statelessmode/sync/helper.go#L110-L153)
+  that compares old and new counts with P and N−P. Its
+  [outer group set](https://github.com/sgl-project/rbg/blob/v0.9.0/api/workloads/v1alpha2/rolebasedgroupset_types.go#L81-L115) still uses ordinals.
+- **LeaderWorkerSet v1.1.0** supports [Hash group identity](https://github.com/kubernetes-sigs/lws/blob/v1.1.0/site/content/en/docs/concepts/leaderworkerset/group-identity/_index.md#L9-L37).
+  A Deployment manages leaders and a readiness gate reflects worker health.
+  Ordinal remains the default, and [Hash rejects nonzero partition](https://github.com/kubernetes-sigs/lws/blob/v1.1.0/pkg/webhooks/leaderworkerset_webhook.go#L627-L643).
+- **NVIDIA Grove** documents [the same 3 → 2 → 3 case in PR #918](https://github.com/ai-dynamo/grove/pull/918).
+  It removes unavailable replica 1 and allocates 3 while 1 drains. Its
+  [v0.2.2-beta1 controller](https://github.com/ai-dynamo/grove/blob/v0.2.2-beta1/operator/internal/controller/podcliqueset/components/podcliquesetreplica/scaling.go#L151-L180) keeps numeric IDs
+  but allows gaps.
+
 ### Questions for maintainers and users
 
 1. Raising P from 1 to 2 with one v1 and three v2 instances would roll one v2
@@ -54,7 +67,7 @@ the total back to three.
 2. Should a surge instance consume a coordinated start immediately and count
    toward `maxSkew` once Ready? How should dependency checks work in reverse?
 3. Which workloads require stable ordinals across replacements, beyond known
-   consumers such as [LeaderWorkerSet](https://github.com/volcano-sh/kthena/blob/a93d4235aa77bd4e5c7fe8f7a4d39363b3d410ed/pkg/model-serving-controller/plugins/lws_labels_plugin.go#L57-L98)
+   consumers such as [Kthena's current LWS adapter](https://github.com/volcano-sh/kthena/blob/a93d4235aa77bd4e5c7fe8f7a4d39363b3d410ed/pkg/model-serving-controller/plugins/lws_labels_plugin.go#L57-L98)
    and the [autoscaling selector](https://github.com/volcano-sh/kthena/issues/1903)?
 
 The [design summary and rollout traces](https://github.com/VanderChen/kthena/blob/feat/024-modelserving-replica-identity/docs/proposal/modelserving-replica-identity.md)
