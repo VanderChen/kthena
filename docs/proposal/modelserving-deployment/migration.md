@@ -49,7 +49,7 @@
 | --- | --- | --- |
 | `spec.replicas`、`roles[].replicas` | 各默认 1，可为 0 | 只决定份数。`workerReplicas` 仍决定单实例 rank 集合，属于模板布局 |
 | `rolloutStrategy.type` | 默认 ServingGroupRollingUpdate。RoleRollingUpdate 使用每个 Role 的设置 | 只有一个层次做模板替换。角色池之间不借 P、S 或 U |
-| 两层 `partition` | 默认 0，整数或百分数，向上取整 | 由绝对序号保护改为稳定版精确份数。提高可能回滚。缩容先按版本盈余筛选 |
+| 两层 `partition` | 默认 0，整数或百分数，向上取整 | 只给稳定版和当前目标版分配份数。灰度期增大 P 后主动补足稳定版，缩容先按版本盈余筛选。过渡版不占 P |
 | `maxUnavailable / maxSurge` | 默认 1 / 0，百分比分别向下 / 向上取整 | 未就绪的受保护成员也占用预算。终止计入物理上限，不给任何实例永久附加 surge 身份 |
 | `updateMethod / progressDeadlineSeconds` | 默认 Recreate。InPlace 限普通容器镜像差异，默认 1800 秒，最小 60 | 以一个更新单元扣减，部分 patch 不算完成。不支持时按原有回退事件处理 |
 | `recoveryPolicy / restartGracePeriodSeconds` | 默认 RoleRecreate / 0，−1 容忍失败。None 只补真实丢失 | 原地补成员沿用身份。整实例重建使用新 ID。按提交点决定重启续办边界 |
@@ -72,7 +72,7 @@
 
 同一快照投影状态。`replicas` 计已具实体且尚未完全退出的 SG，包括有残留成员的退出组，不计纯预约、仅残留 PG 和 Service 的清理项。保留组零 Pod 的短窗可小于 N。`availableReplicas` 计能提供完整服务的组。`unschedulableReplicas` 和 `unschedulableSince` 按阻碍必要成员的调度失败去重、取最早时刻，和可用集合互斥。额外的失败副本不能抹掉已有完整服务。
 
-`currentReplicas`、`updatedReplicas` 分别计全部必需实例已完整应用整 MS 的 current、update 模板的非退出组，不要求 Ready。缺员、混版和未确认 InPlace 不计整版，等价时两者都可计。例如一个组有 1A+2B decode，prefill 未改且全部 Ready，P=1。`replicas=availableReplicas=1`，`currentReplicas=updatedReplicas=0`。只有全量完成才推进 `currentRevision`。灰度停点保留 A、B 两指针。`observedGeneration` 只确认本轮实际处理的 generation，冲突时重读重算。
+`currentReplicas`、`updatedReplicas` 分别计全部必需实例已完整应用整 MS 的 current、update 模板的非退出组，不要求 Ready。缺员、混版和未确认 InPlace 不计整版，等价时两者都可计。例如一个组有 1A+2B decode，prefill 未改且全部 Ready，P=1。`replicas=availableReplicas=1`，`currentReplicas=updatedReplicas=0`。只有全量完成才推进 `currentRevision`。灰度停点保留稳定版、目标版两指针。A 尚为稳定版、B 发布未完成时发 C，指针为 A、C。仅匹配 B 的完整组计入实际组数，能服务就计入可用组数，两个版本计数均不包含它。是否属于过渡版按生效的池判断。若 decode 已独立晋升 B，B 就是它在下一次发布的稳定版，仍可占用该 Role 的 P。各池的过渡版未清完不能报 `PartitionReached`。`observedGeneration` 只确认本轮实际处理的 generation，冲突时重读重算。
 
 按以下优先级只置一个主条件为 True，其他已存在的主条件显式置 False。
 
@@ -82,4 +82,4 @@
 
 协调条件单列。阻塞时 `True` 加稳定原因，仍在推进时 `False/ProgressAvailable`，达到配比停点或全量完成时 `False/RolloutComplete`，与[准入对 Reason 的读取](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/role_coordination_validator.go#L271-L329)一致。条件消息给出作用域、目标、实数和首个阻塞原因，限制长度，不枚举全量 ID。不变不写。
 
-**回退分三类。** 切换前可撤销准备，恢复旧 selector，等未决请求完成再交回旧版本。切换后业务回滚只改模板，沿用 Count 和现有 ID。控制器降级先回到支持双读和 Count 的兼容版本。必须回到纯序号版本时，先停新发布、清完已提交动作、解除无法用旧分区表达的多版本配比，按正常预算和依赖迁回有序布局。先移除占名冲突，再核对旧版 dry-run 无额外删建、原 selector 一组一份、PG 和 Service 可识别、无新格式在途，最后交回旧写者。无法满足时停留兼容版本。裸降级不受支持，反向迁移可能需要再次冷启动。
+**回退分三类。** 切换前可撤销准备，恢复旧 selector，等未决请求完成再交回旧版本。切换后，灰度中可以调高 P 主动回滚。通过[协调准入](rollout.md)后，P=N 全部回到稳定版并保留待发目标。若要撤销发布或恢复已被晋升替代的旧版，显式提交所需模板，按该次发布的 P 执行，全量恢复取 P=0。保留的实例沿用 ID。控制器降级先回到支持双读和 Count 的兼容版本。必须回到纯序号版本时，先停新发布、清完已提交动作、解除无法用旧分区表达的多版本配比，按正常预算和依赖迁回有序布局。先移除占名冲突，再核对旧版 dry-run 无额外删建、原 selector 一组一份、PG 和 Service 可识别、无新格式在途，最后交回旧写者。无法满足时停留兼容版本。裸降级不受支持，反向迁移可能需要再次冷启动。
