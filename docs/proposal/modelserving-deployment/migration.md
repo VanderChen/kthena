@@ -1,10 +1,10 @@
 # 一 · 接管与外部契约
 
-[总览](README.md) · [版本和预算](rollout.md) · [资源与提交](lifecycle.md) · [DFA](state-machine.md) · [验证](verification.md)
+[总览](README.md) · [版本和预算](rollout.md) · [资源与恢复](lifecycle.md) · [DFA](state-machine.md) · [验证](verification.md)
 
 ## 1. 升级与发布是两件事
 
-把升级日的状态固定为 `(MS UID, sourceTarget, stable, mode, trackerUID)`。`sourceTarget` 是旧控制器已接受的模板历史，`stable` 是上次确认完成的基线，两者在灰度中可以不同。新控制器先解码历史、核对 owner 和两层实物，再允许首次写入。**不得把刚读到的最新 spec 无条件存为旧目标**，否则升级过程中用户刚提交的首个新版本会被吞掉。
+把升级日的状态固定为 `(MS UID, sourceTarget, stable, mode)`。`sourceTarget` 是旧控制器已接受的模板历史，`stable` 是上次确认完成的基线，两者在灰度中可以不同。新控制器先解码历史、核对 owner 和两层实物，再允许首次写入。**不得把刚读到的最新 spec 无条件存为旧目标**，否则升级过程中用户刚提交的首个新版本会被吞掉。
 
 使用 [现有规范化模板比较](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/utils/revision_comparison.go#L29-L81)。generation 变化、history 名漂移、默认值等价、仅改数量、预算、恢复策略或元数据均不算新模板。Role 模式按各 Role 的语义投影判定。`sourceTarget` 优先取可验证的 `status.updateRevision`，其次是唯一可证实的旧目标。`currentRevision` 不能由非目标版多数票、最大 index 或最近创建时间补出。
 
@@ -21,13 +21,15 @@
 
 没有可信新建证明的空对象可保持 Legacy，直到首个可证实的新目标。接管检查和恢复策略只处理当前仍需的工作，不能仅因部署新二进制触发一次模板替换。原升级时已在执行且无任何可恢复记录的删除不可能事后精确还原。建议发布前先盘点此类对象，短暂排空旧写请求，保留 Pod 服务。
 
+**存量标记的信任边界。** [当前 Chart](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/charts/kthena/charts/workload/templates/kthena-controller-manager/component/validating-webhook.yaml#L66-L94)没有受管 Pod 的 CREATE/UPDATE 标记保护。启用新标记前先部署独立于驱逐开关的准入保护并盘点存量同名字段。不能仅凭字符串、owner 或 UID 匹配，把保护前的同名注解认作删除授权。有冲突时隔离受影响范围，核清来源后显式迁移或清除冲突再启用，不能追认用户预填的意图。启用 ControllerRevision informer 时还需补齐[现有 RBAC](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/charts/kthena/charts/workload/templates/kthena-controller-manager/rbac/cluster-role.yaml#L155-L164)缺少的 watch 权限。
+
 ### 1.1 切换的唯一生效点
 
-1. **双读。** 所有 controller-manager、驱逐校验、PG/Service 插件和关联消费者都能读取两种身份后，运营方才打开新写入能力。先停旧写者、完成选主交接、同步缓存及旧 tracker。禁止仅靠 leader election 假设旧进程永不重新当选。切换前旧身份读写照常，升级不要求用户重建 MS。
-2. **准备。** Legacy 碰到上表定义的切换输入后，固定旧目标和存量身份，写入受保护的 MS 元数据绑定与 [tracker](lifecycle.md) 的 Preparing 状态。先创建并校验 tracker，再以 MS UID/RV 条件绑定。若中断，未绑定的准备记录只可验证或丢弃，不能授权新建。准备期间停止发新的有序替换。核对旧操作、目标 ControllerRevision、所有关联对象和代表标签。无需给每个在服 Pod 重写实例 ID。
-3. **提交。** 用同一个 tracker 资源版本做条件更新，写入 `mode=Count`、基线、目标、切换 generation 和初始序列。第一次使用新身份的写入必须晚于它。若目标又变，重验后用最新目标。若在提交前恢复原目标且不存在中途切换依据，撤销准备。提交以后即使回到 A 也沿用 Count。
+1. **双读。** 所有 controller-manager、驱逐校验、PG/Service 插件和关联消费者都能读取两种身份后，运营方才打开新写入能力。先停旧写者、完成选主交接、同步缓存及已启用的驱逐预约。禁止仅靠 leader election 假设旧进程永不重新当选。切换前旧身份读写照常，升级不要求用户重建 MS。
+2. **准备。** Legacy 碰到上表定义的切换输入后，在内存中固定已核实的旧目标和存量身份。Preparing 只做检查。此时中断就从现有 MS、历史和存量资源重新判定，无需恢复准备进度。准备期间停止发新的有序替换。核对旧操作、目标 ControllerRevision、所有关联对象和代表标签。无需给每个在服 Pod 重写实例 ID。
+3. **提交。** 核对 MS UID、generation 和 resourceVersion，以一次带版本条件的 MS 元数据更新写入受管的 `mode=Count`、切换 generation 及交接所需的历史引用。读回相同 MS 上的 Count 标志后才可使用新身份。冲突重读，回执丢失先查 MS。交接完毕后清除临时引用，保留模式与必要版本基线。若目标又变，重验后用最新目标。若在提交前恢复原目标且不存在中途切换依据，撤销准备。提交以后即使回到 A 也沿用 Count。
 4. **合并旧新。** 先切换 `/scale` 选择器，再给新副本发 ID。已切模式但选择器尚未切好的重启点只允许完成交接。逻辑 SG 不拆成“旧池”和“新池”分别算预算。旧组内新 Role 必须复用该组原 `group-name`，同一实例补 worker 也沿用原名规则。
-5. **收口。** 不保留按序号恢复、临时位转正、填洞等后台任务。所有旧名的实物消失后可以清掉兼容诊断，Count 绑定与稳定历史引用保留到 MS 删除。对象同名重建以新 UID 重新开始。
+5. **收口。** 不保留按序号恢复、临时位转正、填洞等后台任务。所有旧名的实物消失后可以清掉兼容诊断，Count 标志与当前稳定历史引用保留到 MS 删除。对象同名重建以新 UID 重新开始。
 
 切换时旧混版不等于新目标配比。仅升级和停在旧分区都不触发纠偏。**从切换提交开始按当前 P 纠偏**，包括首次新发布伴随的改量。切换发生在 MS 层，未改 Role 只有在新配额、故障或显式改量确实要求动作时才会动。存在旧分区比例不符的其他 Role 时，在切换前输出按 Role 的增减预览，不能声称所有未改模板都绝对不动。
 
@@ -52,9 +54,9 @@
 | 两层 `partition` | 默认 0，整数或百分数，向上取整 | 只给稳定版和当前目标版分配份数。灰度期增大 P 后主动补足稳定版，缩容先按版本盈余筛选。过渡版不占 P |
 | `maxUnavailable / maxSurge` | 默认 1 / 0，百分比分别向下 / 向上取整 | 未就绪的受保护成员也占用预算。终止计入物理上限，不给任何实例永久附加 surge 身份 |
 | `updateMethod / progressDeadlineSeconds` | 默认 Recreate。InPlace 限普通容器镜像差异，默认 1800 秒，最小 60 | 以一个更新单元扣减，部分 patch 不算完成。不支持时按原有回退事件处理 |
-| `recoveryPolicy / restartGracePeriodSeconds` | 默认 RoleRecreate / 0，−1 容忍失败。None 只补真实丢失 | 原地补成员沿用身份。整实例重建使用新 ID。按提交点决定重启续办边界 |
+| `recoveryPolicy / restartGracePeriodSeconds` | 默认 RoleRecreate / 0，−1 容忍失败。None 只补真实丢失 | 原地补成员沿用身份。整实例重建使用新 ID。重启只续删有可信标记的原 UID，离线无证据只补缺 |
 | `roleCoordination` | 参与者、DAG 和策略不可变，共同名义分区校验保留 | 启动从第一份新容量算，反向改用切入版，见[协调规则](rollout.md) |
-| `schedulerName / gangPolicy / plugins / evictionStrategy` | 默认 volcano，保留显式门槛、不可变约束和驱逐保护层次 | PG 和任务名按身份，驱逐与滚动共享损失投影，PG 不再因只剩零 Pod 就被判废 |
+| `schedulerName / gangPolicy / plugins / evictionStrategy` | 默认 volcano，保留显式门槛、不可变约束和驱逐保护层次 | PG 和任务名按身份，滚动扣除可见的驱逐损失。零 Pod 的 PG 先核对保留依据和引用 |
 | `revisionHistoryLimit` | 默认 10，允许 0 | 引用中的历史永不按非活跃上限裁剪 |
 | `status.*`、`/scale` | 字段和类型保留 | 版本完整性、灰度停点、空态、代表选择按下文定义 |
 
@@ -82,4 +84,4 @@
 
 协调条件单列。阻塞时 `True` 加稳定原因，仍在推进时 `False/ProgressAvailable`，达到配比停点或全量完成时 `False/RolloutComplete`，与[准入对 Reason 的读取](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/role_coordination_validator.go#L271-L329)一致。条件消息给出作用域、目标、实数和首个阻塞原因，限制长度，不枚举全量 ID。不变不写。
 
-**回退分三类。** 切换前可撤销准备，恢复旧 selector，等未决请求完成再交回旧版本。切换后，灰度中可以调高 P 主动回滚。通过[协调准入](rollout.md)后，P=N 全部回到稳定版并保留待发目标。若要撤销发布或恢复已被晋升替代的旧版，显式提交所需模板，按该次发布的 P 执行，全量恢复取 P=0。保留的实例沿用 ID。控制器降级先回到支持双读和 Count 的兼容版本。必须回到纯序号版本时，先停新发布、清完已提交动作、解除无法用旧分区表达的多版本配比，按正常预算和依赖迁回有序布局。先移除占名冲突，再核对旧版 dry-run 无额外删建、原 selector 一组一份、PG 和 Service 可识别、无新格式在途，最后交回旧写者。无法满足时停留兼容版本。裸降级不受支持，反向迁移可能需要再次冷启动。
+**回退分三类。** 切换前可撤销内存中的准备，保留旧 selector，等已知未决请求完成再交回旧版本。切换后，灰度中可以调高 P 主动回滚。通过[协调准入](rollout.md)后，P=N 全部回到稳定版并保留待发目标。若要撤销发布或恢复已被晋升替代的旧版，显式提交所需模板，按该次发布的 P 执行，全量恢复取 P=0。保留的实例沿用 ID。控制器降级先回到支持双读和 Count 的兼容版本。必须回到纯序号版本时，先停新发布、清完已提交动作、解除无法用旧分区表达的多版本配比，按正常预算和依赖迁回有序布局。先移除占名冲突，再核对旧版 dry-run 无额外删建、原 selector 一组一份、PG 和 Service 可识别、无新格式在途，最后交回旧写者。无法满足时停留兼容版本。裸降级不受支持，反向迁移可能需要再次冷启动。
