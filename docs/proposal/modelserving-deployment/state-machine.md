@@ -1,0 +1,175 @@
+# 四 · 分层队列与确定性有限自动机
+
+[总览](README.md) · [兼容](migration.md) · [预算](rollout.md) · [生命周期](lifecycle.md) · [验证](verification.md)
+
+## 1. 统一入口，分层排队
+
+[现状](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/model_serving_controller.go#L369-L616)在 Pod 回调里改变状态、触发删除，[宽限 goroutine 到期也能发 DELETE](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/model_serving_controller.go#L2358-L2440)。目标只有一个逻辑写入口。watch 告诉控制器去哪里重新观察，回调顺序不决定策略。
+
+| 层次 | 键与收到的事实 | 允许做什么 |
+| --- | --- | --- |
+| 事实入口 | MS spec、删除和影响调度的注解，ControllerRevision，Pod 的 UID、rank、Ready、重启、终态、删除，PG、Service、tracker、租约、计时器、API 回执 | 解析 owner，合并脏范围，保留旧 UID、终止及丢失证据，唤醒根。无业务写入 |
+| Q0 全局 ready 队列 | `(namespace,name,msUID)` | 同键单飞。重新 GET 校验 UID。唯一分配实例、选择动作类、计算与提交预算、投影 MS status。不同 M 并行 |
+| Q1 每个 M 的 SG 队列 | `(M,g)`，或代表数量变化的池键 | 汇聚组成员、PG、父级保留/退出状态和整体可用性，登记可行动作。子项变更向上标脏 |
+| Q2 每个 g 的 Role 队列 | `(M,g,roleName)` | 计算该池的版数、健康、依赖、偏差和显式调量，联动依赖的反向边 |
+| Q3 实例工作集 | `(M,g,roleName,r)`，附 rank 位图、原 UID、op | 物化一份已授权操作的有序步骤。回执只带原身份回入口。不能换候选、批准新删除或自行扩展范围 |
+
+Q1–Q3 是按需创建、可丢弃的内存队列及工作集。只唤醒 Q0，根 worker 每次下钻一小批。没有独立抢额度的 SG controller。父级决定保留哪些组，子级提供可执行候选与影响，**自下而上汇总健康，自上而下发许可**。影响多个 SG 的预算从整个池汇总，绝不能仅从脏队列求和。
+
+- 入口锁只保护事实交接。取批时交换活动缓冲区，复制不可变索引版本。新事实进入下一批并设置 dirty。按 UID 保存删除证据，不能用最后一个 Add 抹去前一个 UID 的消失。若未解析 owner，先按 namespace/name 重新查 owner，禁止把历史事件转发成新 UID 的删除权。
+- 同一 MS 同时最多一轮。跨组候选按动作优先级、依赖、健康与成本等[确定顺序](rollout.md)选。对同等候选的分片按有序 g、roleName、r、rank 轮转，游标取已持久化批次序号对候选分片数取模，不能按 map 或事件到达次序。破坏性目标并列时以预算章的完整身份全序为准。不同根用工作队列自然让出。每轮初值建议最多 16 个逻辑授权、64 次子对象写尝试，任一到限即交还，参数待压测。整组准备超过限额可分轮，仍只有一个提交点。
+- 同类独立物化步骤可以有界并发。只有根 worker 提交 tracker 并决定可并发的互斥集合，网络请求不持入口锁。父级退出排斥子创建、补缺和原地动作。同组两个 Role 可以同时换的前提是逐笔重算后仍通过所有约束。回执集合按 op、kind、name、UID 排序归并。已经提交的部分不因同批其余失败回滚。
+- 冷启动、换主、模式变化或索引不可信时，等待各启用 informer 同步，按 owner 全量重建三层索引，先接回旧操作再授权。稳态只重算脏实例、受影响池、依赖闭包和父级汇总。新 spec、全局条件和历史变化使相关缓存失效。队列丢失最多丢调度提示，不应丢已提交操作。
+- 同 M 的主动破坏批次用一次合并实时清点做最后核对，不能每个候选 LIST 整个 MS。无额度不做候选 live LIST。提交前再看输入序号、M.uid、generation、epoch、tracker RV、目标 UID 及预算。若收到影响本批的新事实，放弃尚未提交部分。N 从 3 变 5 时，正在执行的旧退出只收尾，取消尚未批准的下一次换版，下一轮先补净增量。
+- Done 时有新事实或本轮被截断则重新 Add。等待 grace、原地截止、未决写、漏 watch 时登记该 M 最早到期的 AddAfter。故障按作用域有界指数退避，建议 100 ms 到 30 s，正常状态变更可提前唤醒。不因单个卡住的 finalizer 挡住无关组。到期按 M 合并实时复核，时间只触发读，不能证明消失。无任务不成功轮询。
+
+## 2. 怎样定义 DFA
+
+把数据计算和有限控制分开。UID、版本、数量、时间和集合是输入归约器的数据，不把无限个 UID 枚举成状态。对每个 MS、每个实例、每次写请求分别给出 `(Q,Σ,δ,q0,F)`。下表中 Q 为所有行名，Σ 为全体输入列名。每行的首项是状态，每列是一个有限输入符号，单元格为**唯一后继**。输出动作按 `λ(q,s)` 固定，见各表后的说明。F 是此次观察或操作达到目标的接受集合，只有明确标出的终态吸收后续输入。动态实例数意味着控制器是由同一组有限自动机驱动的调谐系统，不能把整个 Kubernetes 集群描述成一个固定大小的 DFA。
+
+每次只从一份规范化快照产生一个符号。若原始谓词为 `g1,…,gn`，最后一项恒真，则 `symbol=i` 当且仅当 `gi ∧ ¬g1 ∧ … ∧ ¬g(i−1)`。所有守卫互斥且并集为全集。观测不足有显式输入，不做无输入跳转。任意时间比较先归约成是否到期，时钟采样和外部回执属于输入。所有表中的错误转移均禁止破坏性写。执行模块不能随机二选一。
+
+### 2.1 迁移 DFA
+
+`q0=Discover`，`F={Count,Ordered}`。Ordered 是稳定保留有序的例外。表只处理可信观察与已读回的模式事实。准备或提交请求成功之前，模式仍按原记录。
+
+| M | fault | count | pin | new | prep | cut | keep |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Discover | Hold | Count | Ordered | Preparing | Preparing | Preparing | Legacy |
+| Legacy | Hold | Count | Ordered | Hold | Preparing | Preparing | Legacy |
+| Ordered | Hold | Hold | Ordered | Hold | Hold | Hold | Legacy |
+| Preparing | Hold | Count | Hold | Preparing | Preparing | Preparing | Legacy |
+| Count | Locked | Count | Locked | Locked | Locked | Locked | Locked |
+| Locked | Locked | Count | Locked | Locked | Locked | Locked | Locked |
+| Hold | Hold | Count | Ordered | Preparing | Preparing | Preparing | Legacy |
+
+按列顺序判定。`fault` 为绑定不可信、已切换标记丢失或与有序保留配置冲突。`count` 为已提交 Count。`pin` 为有序例外。`new` 为证实的新对象。`prep` 为有效准备仍待完成。`cut` 为[迁移章](migration.md)的切换条件成立。其余 `keep` 包含已确认撤销的准备。进入 Preparing 的输出仅为核对、建立绑定、准备和请求 CAS，尚无新身份副作用。Count 遇异常进入 Locked，只有证实 Count 绑定才能解锁。Hold 的恢复必须依据完整持久证据，冲突未排除仍归 fault。Ordered 解除有序保留时先输入 keep 再评估模板。MS 删除由根优先截断。
+
+### 2.2 根调谐 DFA
+
+`q0=Observe`。`F={Full,Partition,Zero,Stop}`。Stop 表示原 UID 不再由本进程写入。为使表可逐格检查，相同转移的工作状态也完整列出。
+
+| Root | end | fence | meta | resume | size | repair | roll | empty | split | full | wait | next |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Observe | Stop | Wait | Bind | Resume | Scale | Repair | Roll | Zero | Partition | Full | Wait | Observe |
+| Bind | Stop | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Observe |
+| Resume | Stop | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Observe |
+| Scale | Stop | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Observe |
+| Repair | Stop | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Observe |
+| Roll | Stop | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Observe |
+| Wait | Stop | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Observe |
+| Full | Stop | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Observe |
+| Partition | Stop | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Observe |
+| Zero | Stop | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Wait | Observe |
+| Stop | Stop | Stop | Stop | Stop | Stop | Stop | Stop | Stop | Stop | Stop | Stop | Stop |
+
+**输入按以下顺序产生。** `end` 在任意时点优先，随后是 `fence`。除 Observe 外，其余状态在批次回执、冲突、让出、到期或有效唤醒时只接受 `next` 回到 Observe。没有事件就保持原状态，不产生新请求。工作态收到非法符号进入 Wait、报告协议错误并安排一次重读。一次 Observe 只向一个工作态发出一次有界批次。
+
+| 顺序 | 输入 | 守卫 | 本次转移的唯一输出 |
+| --- | --- | --- | --- |
+| 1 | end | M.uid 已变、M 删除或失租 | 停发，撤销本进程未发送工作，释放队列。MS 删除走 Kubernetes GC，新 owner 单独建机。读失败不算删除 |
+| 2 | fence | 缓存未同步、全局身份或操作状态不可信 | 零业务写，等待同步或报告原因并重查。有局部冲突只锁关联范围 |
+| 3 | meta | 必须先完成的兼容交接或历史写入可执行 | 只推进模式、代表交接、修正历史引用或持久化目标。需先收尾旧操作时 meta 不成立 |
+| 4 | resume | 有已提交的写确实可续办、未知请求到期复核或能结算的操作 | 只续办原范围、兑现有效 G 或清已确认结果。单纯等待不占本类。连续续办必须遵守下述让出规则。提交前的 Prepare 按原动作类重新判断，无效者只允许取消 |
+| 5 | size | 有可执行的显式调量、净增、缩零或新组初建 | 父级先定保留集合，先补缺再减净多余，禁止同轮启动新的主动替换 |
+| 6 | repair | 有可处理的已证实损坏、缺 rank、故障宽限到期或辅助物修复 | 只做合法故障范围的恢复。故障在分类之前就扣健康，不能被上面的 size 掩盖 |
+| 7 | roll | 有合法的新换版、反向配额修正或滚动多余量收尾 | 用数量章顺序选原地改、先建或先退中的唯一动作，整批同类。未满足的扩容量所依赖的健康容量不得主动删除 |
+| 8 | empty | 显式清空且无在途或残留 | 维持基线，报告 ScaledToZero |
+| 9 | split | 精确配比已达且仍有独立稳定版份额 | 维持 A 与 B，报告 PartitionReached |
+| 10 | full | 全量完成 | 以条件写推进稳定引用，投影完成状态。若提交失败按实际证据重观测，不能提前报告晋升 |
+| 11 | wait | 其余所有输入 | 选择首个阻塞原因，报告范围和唤醒条件，没有超时依据不循环重排 |
+
+**防止大组长期挡住扩容。** 先处理会改变候选授权或预算的必要续办。若剩下的都是独立范围的续办，同时有安全可执行的 size，则上一次已派发 Resume 时，本轮把 resume 谓词置假，让给 size。下一轮仍按表从头判断。最近派发类别随 tracker 中的授权或结算写一起保存。只有读取或发送已授权子步骤时，用本进程的上一批类别覆盖，换主后从持久类别恢复，至多多让出一个批次。该分类位属于归约输入。新的破坏性换版不能靠此规则插队。
+
+根 worker 先对所有旧请求做**只读归并**，再归约以上符号。补齐未建全的既有 r 属于原 Birth 的续办，已建齐后无故缺员属 repair。已有净缺口若来自可识别的局部恢复且必须保持原版，先为该范围留 Refill，不能再被 size 当作无主新份。所有工作态只允许从 Observe 进入时触发动作，Wait 自环不重复写。每轮末尾统一投影 status，允许与同一类工作同轮写。不能预测未观察到的 API 结果。若有已承诺的操作等待外部事件，可继续同一 M 无冲突的其他工作。持续的显式调量可能推迟发布，输出等待原因和队龄，不能为了公平绕开预算。
+
+### 2.3 SG 和 Role 实例共用的生命周期 DFA
+
+每个逻辑 ID 有一个投影。`q0=Scan`，`F={Ready,Gone}` 表示该单元已可用或已彻底退场。是否达到 MS 版本目标仍由根判断。表中每一列都来自当前完整观察，`err`、`retry` 不覆盖已知承诺。初次接管允许直接看见进行中的任意合法状态。
+
+| Unit | err | retire | tail | absent | change | booked | loss | build | down | up | retry |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Scan | Guard | Drain | Cleanup | Gone | Patch | Reserve | Lost | Build | Unready | Ready | Guard |
+| Reserve | Guard | Drain | Cleanup | Gone | Guard | Reserve | Lost | Build | Unready | Ready | Guard |
+| Build | Guard | Drain | Cleanup | Gone | Guard | Reserve | Lost | Build | Unready | Ready | Guard |
+| Unready | Guard | Drain | Cleanup | Gone | Patch | Guard | Lost | Build | Unready | Ready | Guard |
+| Ready | Guard | Drain | Cleanup | Gone | Patch | Guard | Lost | Build | Unready | Ready | Guard |
+| Lost | Guard | Drain | Cleanup | Gone | Guard | Guard | Lost | Build | Unready | Ready | Guard |
+| Patch | Guard | Drain | Cleanup | Gone | Patch | Guard | Lost | Build | Unready | Ready | Guard |
+| Drain | SealGuard | Drain | Cleanup | Gone | SealGuard | SealGuard | SealGuard | SealGuard | SealGuard | SealGuard | SealGuard |
+| Cleanup | SealGuard | SealGuard | Cleanup | Gone | SealGuard | SealGuard | SealGuard | SealGuard | SealGuard | SealGuard | SealGuard |
+| SealGuard | SealGuard | Drain | Cleanup | Gone | SealGuard | SealGuard | SealGuard | SealGuard | SealGuard | SealGuard | SealGuard |
+| Guard | Guard | Drain | Cleanup | Gone | Patch | Reserve | Lost | Build | Unready | Ready | Guard |
+| Gone | Gone | Gone | Gone | Gone | Gone | Gone | Gone | Gone | Gone | Gone | Gone |
+
+按列从左到右归约，最后 `retry` 兜底。**单元机只分类，不直接发请求。** 先按职责范围归约证据。子 r 有损失时，只有确实导致必要角色容量不足才把缺员传给父级。超额副本损坏只上报该实例，不能将仍有完整必要容量的父组降为 W。进入各状态的固定输出是下面的计数和上报。所有真实创建、恢复、修补和删除由根机选中后走写请求机。
+
+| 输入 | 判据与输出 |
+| --- | --- |
+| err | 必需历史、UID、持久操作、父子关系互相矛盾或读不完整。Guard 锁住范围，保留原物理占用和已知损失，不能通过错误恢复撤销承诺 |
+| retire | 可信整单元 Drain 已提交且仍有原成员或删除未证实。计 T，只上报原范围续办。父 g 退出屏蔽子操作。晚到的 Ready 无权变更该符号 |
+| tail | 仅本单元已提交退出或已提交无 Pod 创建撤销、原成员都已消失且只剩原范围的辅助物和操作结算。有效 Birth、局部换员的父组和仅剩 PG 的意外丢失均不满足。Cleanup 上报核验和清理，不能按 PG 重建原单元 |
+| absent | 证实原身份无成员、无保留义务、无未决创建和残留。终止该 ID 的机，外层按最新缺口决定是否分配新 ID。保留组的最后一个子实例退出不满足此条件 |
+| change | 原地操作仍未结算，计 I。部分应用、截止、应恢复由该 op 证据触发续办。转为退出需先有对应提交 |
+| booked | 新单元预约已持久化，尚未物化，计 Q。原单元缺一成员不回到 Reserve |
+| loss | 排除已在 Refill 或其他补回操作中的缺口，检查原 UID 外部真实删除、有建立证据的丢员、策略允许且到期的失败。计 W，上报恢复。已开始的局部补回优先按其操作证据归入 build，不重复启动恢复 |
+| build | 仍有保留依据，初建、补建、扩容尚未齐，或无离线丢失证据的可确认缺口。计 W，按历史上报补齐。额外副本尚未齐但必要集合已可用，不满足此行 |
+| down | 数量已齐但尚不可服务，或已有驱逐损失。计 W，普通未就绪只等待，不能触发删除 |
+| up | 应用历史可证、必要成员齐、所需 Pod 全 Ready、无影响服务的未决写，计 R。额外坏实例只影响它自己和必要的收尾 |
+| retry | 无法分类，保守进入 Guard，等待重读或处置 |
+
+Guard 只有在完成实时重建且证据无冲突后才接收正常符号。已经进入 Drain 或 Cleanup 的实例遇到矛盾进入 SealGuard，保留退出承诺和未核销占用。此后即使连续输入 up 也没有到 Ready 的路径。Gone 永不复活，迟到事件仅唤醒父键。真实新实例必建新机。等不到恢复的持久错误不能形成空转。
+
+### 2.4 单次写请求 DFA
+
+每个请求用 `(M.uid,epoch,op,step,objectUID或确定名)` 区分，`q0=New`，`F={Applied,Rejected}`，分别是效果证实与证实未发生。一次重试属于同一个逻辑意图。对一笔 CAS 的拒绝与对已承诺 DELETE 步骤的拒绝不能混为一谈。
+
+| Write | submit | ack | unclear | yes | no | pending | retry | clash |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| New | Sent | Check | Doubt | Applied | Rejected | Check | Check | Check |
+| Sent | Check | Accepted | Doubt | Applied | Rejected | Sent | Check | Check |
+| Accepted | Check | Accepted | Doubt | Applied | Check | Accepted | Check | Check |
+| Doubt | Check | Accepted | Doubt | Applied | Rejected | Doubt | Sent | Check |
+| Check | Check | Check | Doubt | Applied | Rejected | Check | Check | Check |
+| Applied | Applied | Applied | Applied | Applied | Applied | Applied | Applied | Applied |
+| Rejected | Rejected | Rejected | Rejected | Rejected | Rejected | Rejected | Rejected | Rejected |
+
+身份矛盾先归 `clash`，其次是可证明结果的 `yes/no`，再依次判断有权首次 `submit`、已接受 `ack`、首次超时或刚恢复的未决证据 `unclear`、到期复核后确认仍有权限对同一意图幂等重试 `retry`，其余 `pending`。只有 New+submit 和 Doubt+retry 可以发这一步请求。Accepted 继续观察，Doubt 锁住对应占用并到期复核，Check 强制重新取证。接管时先读 op 重建该步骤，已提交但未证实的写优先从其回执或未决记录恢复，不能发无关新 ID。`unclear` 只在新证据到达时产生一次，持续未决而未到期为 pending，复核到期、身份和授权有效且可幂等时为 retry。示例为新 leader 恢复 CREATE 的 `New → Doubt → Sent → Accepted → Applied`，依次输入 unclear、retry、ack、yes。冲突证据未排除时保持 Check。
+
+`yes` 对 CAS 要核到对应 op，CREATE 要核完整身份，DELETE 要确认原 UID 不再存在，原地 patch 要核该成员修改已生效。DELETE 202 进 Accepted。`no` 需要明确无副作用且没有更早未决写。409 先核对赢家，不能把已成功的重试冲突当作整个 op 失败。Rejected 只终结这次请求，已提交范围的子步骤仍要重新排队。无法确认的超时不会进入 Rejected。
+
+## 3. 一轮执行和组合轨迹
+
+```text
+onFact(evt):
+    merge(ownerUID, affectedScopes, originalUIDs, dueTimes)
+    addOnce(Q0, ownerKey)
+
+reconcile(ownerKey):
+    batch = swapDirtyInputs(ownerKey)
+    view = joinByOwnerAndIdentity(batch, informerSnapshot, verifiedReceipts)
+    mode = migrate(view)
+    units = foldBottomUp(view, mode)
+    balances = projectAllPools(units, reservations, evictions)
+    candidates = filterParentsThenChildren(view, balances)
+    symbol = firstEnabledClass(view, candidates)
+    plan = orderedPrefix(symbol, candidates, simulateAfterEachGrant)
+    if freshAndAuthorized(plan):
+        executeOneClass(plan)
+    publishObservedStatusOnly(view)
+    requeueIfDirtyOrDue(ownerKey)
+```
+
+| 竞争输入 | 归约和唯一行为 |
+| --- | --- |
+| 同一批次看见已承诺的旧组、迟到的 Ready 和新的扩容 | Unit=Drain。能续办且不满足连续 Resume 让出条件时先 Resume。只等 finalizer 或命中让出条件时，有独立空间则 Scale，绝不复活旧 g |
+| 扩容和故障同时到达，受保护 A 已不可用 | 先扣 A 的健康，存在独立扩容就 Scale，下一轮 Repair。没有可用净增时优先 Repair。不会用旧 Ready 额度先滚另一个健康实例 |
+| 子 Role 缩零和父级整组退出 | 父范围先选，不再为该组单独选子缩量。已提交的子退出仍按原 UID 结清 |
+| 两个组争最后一份 U | 依全序挑一个，模拟后健康余量归零，第二个不获授权。watch 倒序不改变结果 |
+| Prepare 已标两个 Pod，复查已看到 P 调高 | 原计划失效，取消准备，零 DELETE。若变化发生于最后一次读取之后且 CAS 已成功，续办原范围再按新 P 重算 |
+| 标记完毕，CAS 响应丢失，此时 leader 切换 | Write=Doubt，新 leader 核 op。读到 Drain 才执行带 UID 条件的删除。仍为 Prepare 且已隔离旧写者时先取消，不能用存活 Pod 猜测 |
+| 唯一 Role 先退、无 PG 和 Service，此时发 C 并换主 | 保留 g 的凭证仍使父级为 W，只释放过期的 G(B)。在原 g 内按新配额补 C，不创建第二个组 |
+| 仅 PG 和新建预约，重复 Add 到达 | Unit=Reserve，一个 Q，根 Resume 同一创建，不再申请第二份 |
+| 旧对象被同名新 UID 替换后收到旧 Delete | 原机 Gone 或 Guard，新对象独立核验。旧授权永远不能套用新 UID |
+
+同一份输入包含实物、已承诺记录、当前已见证的丢失、有限时钟比较结果和当轮策略。归约、候选全序、预算模拟和副作用批次均固定。环境选择哪个请求先完成、某次 watch 是否丢失，是下一轮输入变化。它们不能表现成同一状态、同一输入下的两条无条件出边。
