@@ -2,13 +2,15 @@
 
 [提案](README.md) · [整体设计](design.md) · [内部状态机](state-machine.md) · [字段契约](contract.md)
 
-## 1. 使用者看到三个主状态
+## 1. 两种身份模式，Hash 有三个互斥的主状态
 
-一个已成功投影状态的 ModelServing（MS）在 **Progressing、UpdateInProgress、Available** 三者中恰有一个为 True。沿用 [v1alpha1 的四个 Condition 类型](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/apis/workload/v1alpha1/model_serving_types.go#L405-L478)。第四个 `CoordinatedRoleRolloutBlocked` 独立说明协调阻塞，不参与三选一。不新增 `status.phase`。
+**先看 `spec.replicaIdentity`。** 该字段决定谁负责写状态，创建后不能换路。省略或 Index 使用原条件更新逻辑，保持现有时序、Reason、计数和选择器，包括某些路径主条件未完全互斥的行为。升级不会为满足新投影批量修复 Index 状态。分派隔离时保留最近一次状态，用事件和指标说明原因。模式、滚动粒度、业务阶段三个概念彼此独立。
+
+一个已成功投影状态的 Hash ModelServing（MS）在 **Progressing、UpdateInProgress、Available** 三者中恰有一个为 True。沿用 [v1alpha1 的四个 Condition 类型](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/apis/workload/v1alpha1/model_serving_types.go#L405-L478)。第四个 `CoordinatedRoleRolloutBlocked` 独立说明协调阻塞，不参与三选一。不新增 `status.phase`。
 
 | 主状态 | 进入条件 | 典型离开条件 |
 | --- | --- | --- |
-| `Progressing` | 初建未齐、单纯扩缩、同版修复、交接或清理尚未结束，且没有更高优先级的版本工作 | 目标全部满足进入 Available。此时收到要换版的模板则进入 UpdateInProgress |
+| `Progressing` | 初建未齐、单纯扩缩、同版修复、代表调整或清理尚未结束，且没有更高优先级的版本工作 | 目标全部满足进入 Available。此时收到要换版的模板则进入 UpdateInProgress |
 | `UpdateInProgress` | 当前需要换版、双向调整版本份数、回收过渡版，或相应操作尚未完成。即使预算阻塞、正在优先处理扩容也保持此状态 | 版本配比和健康均满足且相关工作结束进入 Available。撤销发布而只剩同版恢复时进入 Progressing |
 | `Available` | 已达到当前合法目标，全部必要成员完整可用，没有影响该目标的未决操作和清理。包括全量、分区停点和显式清空三个结果 | 新一轮换版进入 UpdateInProgress。无版本工作时，普通扩缩、同版缺员或失去 Ready 进入 Progressing。独立目标版失去所需 Ready 份额时进入 UpdateInProgress。重新观察仍满足目标时自环 |
 
@@ -31,7 +33,7 @@ Progressing ── 开始版本替换 ────────────►│
 
 ## 2. 唯一投影规则
 
-**状态机输入是同一轮核实的事实。** 不读取队列长度作为状态，不把“本轮准备执行的动作”当成结果。纯观察函数计算下列谓词，并按从上到下首个命中选择唯一符号。用当前模式的规划器判定目标满足情况。未切换的 Legacy 和 Ordered 保持原状态口径。以下细则适用于 Count。
+**状态机输入是同一轮核实的事实。** 不读取队列长度作为状态，不把“本轮准备执行的动作”当成结果。纯观察函数计算下列谓词，并按从上到下首个命中选择唯一符号。以下使用 Hash 的数量规划器判定目标满足情况。
 
 | 顺序 | 输入 | 充分判据 | 该轮唯一输出 |
 | --- | --- | --- | --- |
@@ -80,6 +82,8 @@ Progressing ── 开始版本替换 ────────────►│
 
 ## 4. 具体怎么走
 
+下表只有 Ready 变化的两例假设成员完整、无其他可执行动作、未确认故障。此时唯一动作是 Wait。若后续确认触发恢复的故障且宽限到期，满足恢复条件后再选 Repair。仅凭 Ready 变为 False 不发起重建。
+
 | 观察顺序 | 根的本轮动作举例 | 观察到的主状态 |
 | --- | --- | --- |
 | 初建三组，尚未建齐 → 全部就绪 | Scale → Full | Progressing → Available |
@@ -87,8 +91,8 @@ Progressing ── 开始版本替换 ────────────►│
 | 上例把 P 提到 3 → 3A+2B Ready | Roll → Partition | UpdateInProgress → Available，主动回滚一份 |
 | P 降为 0，尚未完成又扩容 | 先 Scale，再 Roll | 两轮都可以是 UpdateInProgress。动作优先级不改变发布事实 |
 | 发 C，已换一部分，协调受阻 → 放行 → 全 C | Wait → Roll → Full | UpdateInProgress 保持，协调条件 True → False。最后 Available |
-| 分区停在 1A+2B，份数不变，只有 A 不再 Ready | Wait 或 Repair | Progressing，旧版修复后回到 Available |
-| 相同分区，只有一份 B 不再 Ready | Wait 或 Repair | UpdateInProgress，独立目标版必要 Ready 数恢复后回到 Available。若 A 和 B 已等价则按同版修复归 Progressing |
+| 分区停在 1A+2B，份数不变，只有 A 不再 Ready | Wait | Progressing，旧版修复后回到 Available |
+| 相同分区，只有一份 B 不再 Ready | Wait | UpdateInProgress，独立目标版必要 Ready 数恢复后回到 Available。若 A 和 B 已等价则按同版修复归 Progressing |
 | A 稳定时失去一个 worker，重启无证据 → 补齐 | Repair → Full | Progressing → Available，兄弟 UID 保留 |
 | 改为零 → 终止成员消失，辅助物清完 | Scale → Resume → Zero | Progressing → Available，availableReplicas=0 |
 | 已有可用状态，LIST 失败 → 恢复读取 | Wait → Observe | 沿用旧值且不推进 generation，下一次可信观察再投影 |
@@ -96,12 +100,12 @@ Progressing ── 开始版本替换 ────────────►│
 
 ## 5. 还有哪几台内部状态机
 
-它们全部复用同一份快照。对外只有上面的三种主状态。下表按单台机器计数，不能把各台机器的状态数相加当作 MS 的 phase 数。
+分派机覆盖全部对象，其余四张表仅描述 Hash。对外仍然只有上面的三种 Hash 主状态。下表按单台机器计数，不能把各台机器的状态数相加当作 MS 的 phase 数。
 
 | 机器 | 状态 | 管理者与粒度 |
 | --- | --- | --- |
 | Public | 3 个主状态和 1 个未上报初始值 | 每个 MS 一份。只投影条件 |
-| 模式 | Discover、Legacy、Ordered、Preparing、Count、Hold、Locked，共 7 个 | 每个 MS 一份。Count 的生效标志跨重启保留 |
+| 入口分派 | Discover、Index、IndexHold、Hash、HashHold、Stop，共 6 个 | 每个 MS UID 每次持有领导权期间一份。重读 spec 选路，隔离态不写业务资源 |
 | 根调谐 | Observe、Bind、Resume、Scale、Repair、Roll、Wait、Full、Partition、Zero、Stop，共 11 个 | 每个 MS 同时只有一个根 worker。Observe 选择一个动作类，工作后经 next 回到 Observe，Stop 吸收 |
 | 单元 | Scan、Reserve、Build、Unready、Ready、Lost、Patch、Marked、Drain、Cleanup、SealGuard、Guard、Gone，共 13 个 | 每个 g 或 r 独立分类。没有子级写入授权。换主重新 Scan |
 | 写请求 | New、Sent、Accepted、Doubt、Check、Applied、Rejected，共 7 个 | 每个进程内请求。Accepted 等待实物，Doubt 保守占用。Applied 和 Rejected 终止本次请求 |

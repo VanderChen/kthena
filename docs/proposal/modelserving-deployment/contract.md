@@ -1,8 +1,8 @@
 # ModelServing API 与可观察行为契约修订稿
 
-[总览](README.md) · [接管](migration.md) · [对外状态](states.md) · [复合场景](scenarios.md) · [版本与预算](rollout.md) · [身份与恢复](lifecycle.md) · [调谐与 DFA](state-machine.md) · [验收](verification.md)
+[总览](README.md) · [模式选择与迁移](migration.md) · [对外状态](states.md) · [复合场景](scenarios.md) · [版本与预算](rollout.md) · [身份与恢复](lifecycle.md) · [调谐与 DFA](state-machine.md) · [验收](verification.md)
 
-本稿规定 Count 模式的目标行为，待评审。**沿用**指 [main @ a8e74f660](https://github.com/volcano-sh/kthena/tree/a8e74f66063ed0e679f0800dc69d3023e9d26a83) 的接口和约束，**修订**指切换后的差异，**新增**指配套保护或证据。Legacy 的交接按 MIG 族执行。编号用于关联场景、断言和评审意见。此稿不改写已有 runner 断言，也不代表候选版本已经通过验证。
+本稿规定双模式的目标行为，待评审。**沿用**指 [main @ a8e74f660](https://github.com/volcano-sh/kthena/tree/a8e74f66063ed0e679f0800dc69d3023e9d26a83) 的接口和约束，**修订**指 Hash 相对基线的差异，**新增**指新字段、保护或证据。API 的通用约束和 MIG 约束两路，API-05 的新零规模行为只适用于 Hash。IDX 单独定义 Index 的兼容边界。其余各族以 Hash 为适用对象，不反向改变 Index。编号用于关联场景、断言和评审意见。此稿不改写已有 runner 断言，也不代表候选版本已经通过验证。
 
 **对照范围。** runner 2.12 的 `docs/specs/modelserving-api-reference.zh-CN.md`，快照 `d62364daa5319748989dad5dc474b9ea237b4efa`。第 1 节对应 API，第 2–4 节对应 REV 和 ROL，第 5–7 节对应 CO、REC、EVI，第 8–10 节对应 SCH，第 11 节的分支差异见 MIG-04，第 12 节对应 PLG。ID 和 OBS 补充身份及对外状态。稳定编号用于指向规则，预期结果还须与[逐事件场景](scenarios.md)同时满足。另见[多副本换主的版本差异](decisions.md)。
 
@@ -18,6 +18,18 @@
 | API-04 沿用 | `R.entryTemplate`、`R.workerReplicas`、`R.workerTemplate` | 每实例恰一 entry。worker 数 W 必填，非负 int32，W>0 必须有 workerTemplate，W=0 时可保留。两种模板均用 `metadata.labels`、`metadata.annotations` 和 PodSpec。每个已给模板都要通过[原生模板校验](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/pod_template_validation.go)与镜像校验，包括零副本和未使用的 workerTemplate。校验在副本上默认化，不回填提交对象 |
 | API-05 修订 | 显式零规模 | 某 Role 为零只清该池。SG 数为零或全部 Role 为零时清空实物，不建空 PG、空组或额外副本。无服务的空范围不能晋升稳定版。恢复正数后按保留的稳定版与当前模板重新配比 |
 | API-06 沿用与新增 | 创建、更新与准入失败 | 更新须读取有效旧对象。任一字段违规，整次请求拒绝并指出字段，不部分应用同次改量或镜像更新。准入通过后仍可能因插件、Pod 准入、资源或调度受阻。绕过校验的存量非法值按范围报告并停止相关危险操作，不擅自截断。新增受管字段保护见 ID-03 |
+| API-07 新增 | `spec.replicaIdentity` | 可选枚举 Index、Hash。旧对象缺省与新建省略均为 Index，Hash 仅创建时显式指定，作用于两层。空串、未知值拒绝。模式不参与模板比较。适配器约束见 MIG-03 |
+| API-08 新增 | 更新、子资源和无效输入 | 按[规范值矩阵](migration.md)在资源根校验 spec 存在及身份不可变，覆盖字段添加、清空、父控制器 PUT 和整段 spec 移除。Index 与缺省间等价。Hash 被旧客户端丢字段必须拒绝。调量、缩零、重启和合法滚动粒度变更不改变模式。已存非法值停止写入并告警 |
+
+## IDX · Index 的独立兼容契约
+
+| 编号 | 输入 | 必须满足的行为 |
+| --- | --- | --- |
+| IDX-01 沿用 | 旧发布和日常运维 | 同 UID 始终由 Index 处理。保留原名称、rank、历史、owner、PG 和 DNS 规则。升级不强加新标签、重启或历史。旧目标未完成时继续原流程 |
+| IDX-02 沿用 | 两层分区 | [按绝对序号保护](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/model_serving_controller.go#L1007-L1102)。序号低于 P 的已有位置免于模板替换。上调 P 不主动替换已在该位置的新版。补空位时按原层次、分区和可用历史取版。保护不豁免缩量和故障恢复 |
+| IDX-03 沿用 | 缩量、补位和 surge | 仍按健康、成本和原顺序选退。允许出现稀疏序号，扩量时找空位。[临时位](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/surge_rollout.go#L37-L160)依原标记管理。未标记高号不能仅按位置视为临时。需要归位时先补正式位再回收，协调进度按原口径 |
+| IDX-04 沿用 | 重启、故障、驱逐、原地更新 | 依据在用版本的故障范围、宽限、应用历史、原 UID 和进度判断。不得套用 Hash 的删除标记、补缺与按份数回滚语义。事件入口调整后须对照旧镜像逐步回归 |
+| IDX-05 沿用 | 状态与采样 | 沿用原条件、版本进度及 `/scale` 首 Role 的 0 号 entry 规则，含空组清单路径。首 Role 为零或 0 号不在时保留原采样行为。不得给旧 Pod 回填 Hash 代表标签。内置采样沿用用户过滤 |
 
 ## REV · 发布、等价与历史
 
@@ -26,7 +38,7 @@
 | REV-01 沿用 | [历史内容](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/utils/revision_data.go) | 整 MS 快照保存有效 scheduler、规范化插件序列、按名排序的 Role 名、entry 模板、worker 数和模板。两层 replicas、滚动与驱逐参数、恢复、历史上限、gang、网络拓扑、引导策略和 MS 自身元数据不产生模板版本。Pod 模板内用户标签、注解和规约可改变版本 |
 | REV-02 沿用 | [语义比较](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/utils/revision_comparison.go) | 每个 Role 只比较适用的模板和插件输入，整 MS 比较各投影。忽略控制器覆盖的 scheduler、GROUP_SIZE、WORKER_INDEX，适用 headless 时忽略受管 ENTRY_ADDRESS。W=0 忽略闲置 worker 内容，仍保留影响发现的模板存在性。不能把所有 Pod 缺省值一概抹掉。hash 相等或不同都不能替代语义比较 |
 | REV-03 修订 | 稳定 A、目标 B | A 取上次已提交的全量成功历史，B 取当前已持久化的目标。各 Role 在所有期望组都存在、该 Role 正规模且全部精确为 B、完整 Ready、无相关旧实例和在途后，可按 Role 名单独提交稳定引用。整 MS 全量收敛才推进 `currentRevision`。禁止以多数、最大序号、到达顺序或迟到 Ready 推断晋升 |
-| REV-04 修订 | `spec.revisionHistoryLimit` | 非负 int32，默认 10。只裁剪未引用历史，0 也保留交接所需引用、稳定和目标、Role 基线、过渡版、终止成员、辅助物、原地更新和已知未决请求引用。重启清点完成前不裁剪。元数据与状态交错时保护并集。历史丢失、异主或不可解码时隔离受影响范围，报告历史名，不推断为过量旧版 |
+| REV-04 修订 | `spec.revisionHistoryLimit` | 非负 int32，默认 10。只裁剪未引用历史，0 也保留稳定和目标、Role 基线、过渡版、终止成员、辅助物、原地更新和已知未决请求引用。重启清点完成前不裁剪。元数据与状态交错时保护并集。历史丢失、异主或不可解码时隔离受影响范围，报告历史名，不推断为过量旧版 |
 
 ## ROL · 两层策略与分区
 
@@ -60,8 +72,8 @@
 | 编号 | 接口 | 契约 |
 | --- | --- | --- |
 | ID-01 修订 | `modelserving.volcano.sh/` 标签 | 保留适用的 name、group-name、role、role-id、entry、revision、role-template-hash。新建加 group-instance-id、role-instance-id、rank。组 g 和实例 r 使用各自的 128 位 ID。换组换 g 和 r，保留组只换实例时沿用组名和 g、换 r。局部补员保留可证的 g、r、rank，Pod UID 更新 |
-| ID-02 沿用与修订 | 地址和成员 | entry rank=0，worker rank=1…W，WORKER_INDEX 等于 rank，GROUP_SIZE=W+1。仅实例内有序。旧名字作为不透明标识，可按旧格式修补原实例。整份替换可改变名字、DNS 和 PG UID。新名过长按[短名与摘要规则](lifecycle.md)处理，禁止截断原组名或接管异主资源 |
-| ID-03 新增 | 权限与冲突 | 切换前独立保护 MS 模式与版本引用、子对象身份、原地和删除标记。模板、插件或未经授权客户端不得写入内部意图。保护启用前的同名注解不能自动获信。异主、混代、重复 rank 或矛盾历史均不获健康信用，隔离受影响范围。不阻止正常外部删除和 owner GC |
+| ID-02 沿用与修订 | 地址和成员 | entry rank=0，worker rank=1…W，WORKER_INDEX 等于 rank，GROUP_SIZE=W+1。仅实例内有序。Hash 身份缺失时禁止从数字旧名推导。整份替换可改变名字、DNS 和 PG UID。新名过长按[短名与摘要规则](lifecycle.md)处理，禁止截断原组名或接管异主资源 |
+| ID-03 新增 | 权限与冲突 | 开放 Hash 前独立保护版本引用、子对象身份、原地和删除标记。模板、插件或未经授权客户端不得写入内部意图。保护启用前的同名注解不能自动获信。异主、混代、重复 rank 或矛盾历史均不获健康信用，隔离受影响范围。不阻止正常外部删除和 owner GC |
 
 ## REC · 故障与重启
 
@@ -90,7 +102,7 @@
 | PLG-01 沿用 | `spec.plugins[]` | 默认空，按声明顺序执行。name 必填，type 仅 BuiltIn 且默认 BuiltIn，config 为插件 JSON。scope.roles 空选全部，scope.target 默认 All，另可选 Entry、Worker。Pod 钩子按范围生效。重名、未注册名称、无效私有配置或不支持的范围可能在构建或执行时报错，不能用 MS 创建成功推定插件可运行 |
 | PLG-02 沿用 | [插件不可变](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/plugin_validation.go) | 即使规模为零或当前未命中也比较全部声明。省略与空列表、默认值、Role 白名单去重重排、空白与 JSON 对象键序、config 省略与 null 等价。插件顺序和私有数组顺序有意义，空对象与省略不保证等价。实质修改需新建 MS |
 | PLG-03 沿用与修订 | headless-service | target 仅省略或 All。选中且有 workerTemplate 时每实例维护两个 headless Service，分别选 entry 和全部成员，发布未就绪地址，维护 hostname、subdomain 与 ENTRY_ADDRESS。W=0 也依模板存在性判定。只修复可证归属的资源。PD 路由按 group-name 相等分组，不解析序号 |
-| PLG-04 沿用 | demo-pod-tweaks、lws-standard-labels、drain | 分别按配置定制 Pod、适配 LWS 标准身份、注入排空钩子。drain 由 MS 的 `modelserving.volcano.sh/drain-timeout` 管理，省略或 0 关闭，正时长至少 60 秒。保留已有 preStop。entry 模板同前缀 drain-kv-buffer 最多 30 秒。MS 注解变化不单独触发滚动 |
+| PLG-04 沿用 | demo-pod-tweaks、lws-standard-labels、drain | 分别按配置定制 Pod、仅对 Index 适配 LWS 标准身份、注入排空钩子。drain 由 MS 的 `modelserving.volcano.sh/drain-timeout` 管理，省略或 0 关闭，正时长至少 60 秒。保留已有 preStop。entry 模板同前缀 drain-kv-buffer 最多 30 秒。MS 注解变化不单独触发滚动 |
 | PLG-05 沿用 | `spec.bootstrapAccelerateStrategy` | 默认不启用，配置后 provider 默认且仅 ModelExpress。roles 为空选全部，否则须是已知且互异的 Role。initialSeedReplicas 默认 1，正整数或 1%…100% 的 SG 数向上取整。任一相关池无可用权重源且种子已满时暂停新组准入，已获准组可继续。零规模不建种子 |
 | PLG-06 沿用 | `spec.bootstrapAccelerateStrategy.modelExpress` | 省略时自行配置引擎环境。配置时 engineContainers 非空且互异，各选中 Role 的 entry 和已给 worker 模板须各匹配至少一个普通容器。readyURL 如给出须为绝对 HTTP(S) URL，保留已设的 MX_ARTIFACT_READY_URL。禁止显式注册 modelexpress。受管插件在用户插件之后执行 |
 
@@ -102,7 +114,7 @@
 | EVI-02 沿用 | ServingGroup，默认 | 在 minAvailable、maxUnavailable 中任选且只选一项，基数为期望 SG 数。Role 层字段不能替代本层必需值。按 g 计完整可用组 |
 | EVI-03 沿用 | Role | roleMinAvailable、roleMaxUnavailable 两张 map 必须恰有一张非空。键为有效 Role 名，按目标所在组的同名 Role 实例计，基数为该 Role 期望实例数。未配置 Role 的最低数为 0，其他 SG 不能借出额度 |
 | EVI-04 沿用 | 门槛与拒绝 | 非负整数或 0%…100%，两类百分比都向上取整。最低数不得超过基数。最大不可用整数可超基数，换算最低数为 `max(0,基数−允许损失)`。基数为零放行。其余情况下新损失要求可用数严格大于最低数。例如 3 份、驱逐 maxUnavailable=25% 可损失 1 份，同值滚动 U 为 0 |
-| EVI-05 沿用与修订 | [预约与去重](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/eviction_handler.go) | 已不可用单元内，目标 Pod 已不 Ready 或单元已有有效预约可放行，否则仍检查余量。因门槛或预约写入失败拒绝时返回 429 和原因。预约按逻辑单元绑定触发 Pod，默认 TTL 60 秒。根和 webhook 将可见预约、退出、终止、故障按适用层去重。跟踪 ConfigMap 只记驱逐，未启用时不依赖它。并发驱逐和滚动缺少跨对象原子保证 |
+| EVI-05 沿用与修订 | [预约与去重](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/eviction_handler.go) | 已不可用单元内，目标 Pod 已不 Ready 或单元已有有效预约可放行，否则仍检查余量。Hash 须按完整历史布局判断可用性，缺员不能因幸存者 Ready 提前释放预约。因门槛或预约写入失败拒绝时返回 429 和原因。预约按逻辑单元绑定触发 Pod，默认 TTL 60 秒。根和 webhook 将可见预约、退出、终止、故障按适用层去重。跟踪 ConfigMap 只记驱逐，未启用时不依赖它。并发驱逐和滚动缺少跨对象原子保证 |
 
 ## OBS · 状态、扩缩与诊断
 
@@ -112,16 +124,18 @@
 | OBS-02 修订 | `currentRevision`、`updateRevision`、`currentReplicas`、`updatedReplicas`、`collisionCount` | 版本指针指向整 MS 稳定与目标历史。两计数分别要求非退出组完整应用对应模板，无需 Ready。等价可同时计，混组、缺员或未确认原地更新可两边都不计。仅一组中同名 Role 为 1A+2B 全 Ready 时，实际和可用各 1，两版本数各 0。collisionCount 用于历史命名冲突重试 |
 | OBS-03 修订 | `unschedulableReplicas`、`unschedulableSince` | 仅必要成员的不可调度阻塞按组去重，与可用集合互斥。取当前阻塞中的最早时刻，归零清除时间 |
 | OBS-04 修订 | `conditions` | 主条件按优先级恰一项为 True。未收敛的换版或配比调整为 UpdateInProgress，其余初建、改量、恢复、收尾或阻塞为 Progressing，精确收敛为 Available。灰度停点写 UpdateInProgress=False/PartitionReached。显式零规模清空后 Available=True/ScaledToZero，可用数 0。协调条件 CoordinatedRoleRolloutBlocked 独立，阻塞为 True，推进为 False/ProgressAvailable，停点或完成为 False/RolloutComplete |
-| OBS-05 修订 | `/scale`、`status.labelSelector` | 写 `spec.replicas`，读 `status.replicas`。Count selector 用 MS 名、entry 和同前缀 scale-owner=MS UID。每组最多一个非退出代表。保留现任，否则优先原 0 号匹配者，再按首个非空 Role、Ready、实例 ID 和 UID 选择。先撤旧再加新，无 entry 可无样本。内置 autoscaler 仍采所有符合用户选择器的 entry |
+| OBS-05 修订 | `/scale`、`status.labelSelector` | 写 `spec.replicas`，读 `status.replicas`。Hash selector 用 MS 名、entry 和同前缀 scale-owner=MS UID。每组最多一个非退出代表。保留现任，否则按首个非空 Role、Ready、实例 ID 和 UID 选择。先撤旧再加新，无 entry 可无样本。内置 autoscaler 仍采所有符合用户选择器的 entry |
 | OBS-06 新增 | 事件与重试 | 同一 MS UID 统一归并事实，按根级决定授权并反馈状态。阻塞给出作用域、目标、实数及首个原因。无变化不重复写状态。事件不能充当删除、晋升或恢复授权。涉及历史、读失败和身份冲突的操作等待核清，独立安全范围可继续 |
 
 ## MIG · 兼容与替代边界
 
 | 编号 | 时点 | 用户可核查的承诺 |
 | --- | --- | --- |
-| MIG-01 修订 | 升级 | 新建证据充分时直接 Count。既有对象只接管，保留旧身份、UID、分区和 owner。先双读、保护内部字段、清点和排空旧写者。旧目标不能由最新 spec 直接代填。仅调量、预算或元数据不触发模板迁移 |
-| MIG-02 修订 | 正常发布 | 以带 UID、generation 和资源版本检查的 MS 模式提交为界。按[交接判据](migration.md)可在已有全量 Recreate 途中直接保留目标实例。旧灰度停点等下次语义发布。先完成 selector 交接，再用新 ID 创建。整组全量重建一轮即可退出旧名。局部、分区、原地更新允许旧名长期保留，不为修号额外滚动 |
-| MIG-03 修订 | 除外与降级 | 真实 LWS controller owner 或管理员按命名空间、名字、UID 明确保留者继续有序。固定 DNS、旧 role-id、连续序号选择器需迁移。Count 后先回到支持双读与 Count 的兼容控制器。回纯有序版本须按预算恢复可表达的有序布局并核对旧版无额外动作，可能再次冷启动 |
-| MIG-04 范围 | 旧 runner 契约对照 | 两层按序号保护、稀疏补洞、临时 surge 转正和正式序号进度由 ROL、CO、MIG 替代。零规模预算按 ROL-04，gang 与拓扑按 SCH-02/04。其他分支的 servingGroupAntiAffinity、roleAffinity、roleAntiAffinity、pod-discovery、ranktable 及其模板保护不属于本主线新增接口。原生 Pod affinity 仍按 Pod 模板处理 |
+| MIG-01 修订 | 升级 | 先限制创建 Hash，完成 CRD、校验、写保护、RBAC 和所有可当选写者的升级。核对 Index 稳态零额外删建及在途行为对等后再放行显式创建。旧对象永远不因正常发版切换 |
+| MIG-02 修订 | 分派 | 启动扫描、子对象事件、定时到期和回执统一送 Q0。按 UID 单飞，重读后一次只调用一条路径。两路驱逐预约均须[复查 UID，禁止重置异主跟踪对象](lifecycle.md)，冲突时拒绝并重试。两路不共用业务缓存、授权、历史回收、执行器或状态写入。分支报错、超时和冲突都不能改投另一分支 |
+| MIG-03 修订 | 适配与降级 | LWS 生成对象固定 Index。Hash 配 LWS owner 或序号插件拒绝。父级必须规范化缺省，不得替换模式。更新和清理复查原 owner、UID 和模式，删除带 UID 前提。纯 Index 二进制降级前必须阻止创建、清退全部 Hash 对象及在途工作，包括零规模对象 |
+| MIG-04 范围 | 旧 runner 契约对照 | 仅对 Hash，两层按序号保护、稀疏补洞、临时 surge 转正和正式序号进度由 ROL、CO、MIG 替代。零规模预算按 ROL-04，gang 与拓扑按 SCH-02/04。其他分支的 servingGroupAntiAffinity、roleAffinity、roleAntiAffinity、pod-discovery、ranktable 及其模板保护不属于本主线新增接口。原生 Pod affinity 仍按 Pod 模板处理 |
+| MIG-05 新增 | 分批迁移与退回 | 另建不同名字的 Hash MS，独立调量和路由。外部按可预热、可排空的整组切流。没有联合额度、自动转属或隐式回退。已退旧组需先恢复旧容量才能安全退回对应流量 |
+| MIG-06 新增 | 弃用 Index | 不按日期自动改默认值，不将缺省重解释为 Hash。先评估新建限制，再查所有依赖和存量、客户端及回退窗口，满足[退出条件](verification.md)并经另行 API 评审才移除 |
 
 验收同时记录请求是否通过、各作用域的版本数、Pod 与辅助物 UID、Ready、状态和事件。单看最终镜像不能证明过程中没有额外重建，也不能证明宽限、排序和预算正确。

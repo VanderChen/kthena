@@ -2,6 +2,8 @@
 
 [总览](README.md) · [兼容](migration.md) · [数量与预算](rollout.md) · [DFA](state-machine.md) · [验证](verification.md)
 
+本章只适用于 Hash。Index 按[原身份契约](contract.md)独立管理已有工作负载。模式由不可变 spec 确定，与下述故障恢复证据分开处理。任何一方都不认领另一方的资源。
+
 ## 1. 能定位、能区分代际、能重试
 
 | 键 | 组成 | 生命周期 |
@@ -14,9 +16,9 @@
 模板 hash 只判等价，不能标识副本。为每个新 g、r 分配 128 位 ID，编码为 DNS 安全的小写 base32。分配器按已排序的计划顺序提供新 ID，分配结果是输入。DFA 和候选选择不依赖随机分支。请求前在内存中保留 ID 和确定名称，同一请求重试沿用原 ID。重启从存活资源读取，不能从缺口反推旧 ID。兼容 [#2126 的两级身份思路](https://github.com/volcano-sh/kthena/pull/2126)，不假设该 PR 已合入。
 
 - 新子对象保留 `modelserving.volcano.sh/{name,group-name,role,role-id,entry,revision,role-template-hash}` 中适用的键，增加同前缀的 `group-instance-id`、`role-instance-id` 和显式 `rank`。PG 写 MS、组名和 g。Role Service 写 g、r 和布局引用。新 Pod 的组名、role-id 使用包含非数字前缀的短串，例如 `m-gx7k2p`、`decode-rh4q9m`，Pod 形如 `m-gx7k2p-decode-rh4q9m-0`。实际短串初始取 12 位，例中省略。Pod 上的 Volcano TaskSpecKey 注解与 role-id 一致，保留[子组的 MatchLabelKeys](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/podgroupmanager/manager.go#L637-L663)。
-- 命名函数统一服务于 Pod、PG、双 headless Service、hostname、ENTRY_ADDRESS 与清理。旧[名称校验](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/validator.go#L163-L189)按十进制宽度估算，不能直接追加长 ID。保持旧合法输入。新 group-name 与 PG 名超长时一起降为 `g-<完整组 ID>`，role-id 独立回退到 `r-<完整实例 ID>`。例如旧 55 字符 MS 名加单字母 Role 在三段单位数下恰好 63 个字符，不能再拼 12 位后缀。旧组内新增 Role 不能截断原组名。将超长新 Pod 名降为 `m-<完整路径的 128 位摘要>-<rank>`，为 discovery 名保留[现有短名回退](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/plugins/headless_service_plugin.go#L67-L106)。所有名称及标签独立验长。发起前检查同名对象、在途名及同组 role-id 唯一性。冲突且尚未有任何副作用时换一个 ID，有部分实体后冻结冲突范围，不重命名或接管异主。
-- 旧对象优先认有效的现存实例 ID。没有时严格按旧生成规则核 MS owner UID、group-name、roleName、role-id、成员名和 rank，派生 `legacy(M.uid,group-name)` 和 `legacy(g,roleName,role-id)`，与新 ID 分域。只用于一次接管的旧存活路径。任何整体重建都不能重发旧路径。旧名字仍可按原格式补同一成员。旧格式曾复用名字，旧事件必须另验具体 UID，尤其是初次接管前的 tombstone。
-- 插件运行后再次校验保留键。替换[按数字判断资源](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/model_serving_controller.go#L2566-L2595)、从 role-id 反解角色、按[序号范围清孤儿](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/auxiliary_cleanup.go#L75-L144)等所有入口。分组、日志、binpack、历史、驱逐和状态使用同一解码器。缺失、重复 rank、混 owner、混实例、矛盾历史均不给健康信用，不能按模糊前缀删除。
+- 命名函数统一服务于 Pod、PG、双 headless Service、hostname、ENTRY_ADDRESS 与清理。旧[名称校验](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/validator.go#L163-L189)按十进制宽度估算，不能直接追加长 ID。保持旧合法输入。新 group-name 与 PG 名超长时一起降为 `g-<完整组 ID>`，role-id 独立回退到 `r-<完整实例 ID>`。例如旧 55 字符 MS 名加单字母 Role 在三段单位数下恰好 63 个字符，不能再拼 12 位后缀。保留组内新增实例不能截断原组名。将超长新 Pod 名降为 `m-<完整路径的 128 位摘要>-<rank>`，为 discovery 名保留[现有短名回退](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/plugins/headless_service_plugin.go#L67-L106)。所有名称及标签独立验长。发起前检查同名对象、在途名及同组 role-id 唯一性。冲突且尚未有任何副作用时换一个 ID，有部分实体后冻结冲突范围，不重命名或接管异主。
+- 只解码当前 MS UID 下的 Hash 实物。核对受保护的实例 ID、组名、Role、成员布局、rank 和 owner。只见序号对象、伪造标记或不同身份指向同名资源时隔离并报告，不派生新 ID，不按旧名字修补。另一个 MS 的对象即使模板相同也不计为本池实例。
+- 插件运行后再次校验保留键。Hash 不能沿用[按数字判断资源](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/model_serving_controller.go#L2566-L2595)、从 role-id 反解角色、按[序号范围清孤儿](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/auxiliary_cleanup.go#L75-L144)等所有入口。本分支的分组、日志、binpack、历史、驱逐和状态使用同一解码器。缺失、重复 rank、混 owner、混实例、矛盾历史均不给健康信用，不能按模糊前缀删除。
 
 ## 2. 跨重启的恢复边界
 
@@ -24,7 +26,7 @@
 
 | 信息 | 保存位置 | 重启后做什么 |
 | --- | --- | --- |
-| 一次性 Count 切换、稳定和目标版本、单独完成的 Role 基线 | MS 受管元数据、status 和 ControllerRevision | 校验 UID、切换标志和版本历史。避免恢复旧序号或误把未完成的版本当稳定版 |
+| 模式、稳定和目标版本、单独完成的 Role 基线 | MS spec、受管版本元数据、status 和 ControllerRevision | 核验 UID、不可变模式和本对象版本历史。不能误把未完成的版本当稳定版 |
 | 对象身份、已应用版本、主动删除意图、原地更新进度 | 存活资源上的身份字段、绑定原 UID 的 Pod 删除标记和原地更新注解 | 按实际 UID 逐项核实。已有驱逐跟踪只用于驱逐 |
 | 分层队列、初建预期、待补许可、冻结的候选集合、超时请求、故障宽限起点 | 当前进程内存 | 换主后丢弃。等待缓存同步，再按实物和现行 spec 重算。故障宽限从本进程重新观察开始 |
 
@@ -63,7 +65,7 @@
 
 ## 3. 只续办可证明的删除
 
-[基线只在进程内冻结原 Pod UID](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/pod_deletion_targets.go#L34-L49)。本提案拟在主线增加逐 Pod 的 `workload.kthena.io/deletion-scope=Role|ServingGroup` 和 `workload.kthena.io/deletion-target` 标记，与工作区已验证的恢复约定保持一致。target 核对 M.uid、原 Pod UID、范围、组、Role 和实例身份。兼容读取旧身份，模板和插件不得注入或传播标记。标记是对应 **Pod UID** 的删除意图。仅凭相同组名、实例名或范围值不能扩大它。
+[基线只在进程内冻结原 Pod UID](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/pod_deletion_targets.go#L34-L49)。本提案拟在主线增加逐 Pod 的 `workload.kthena.io/deletion-scope=Role|ServingGroup` 和 `workload.kthena.io/deletion-target` 标记，与工作区已验证的恢复约定保持一致。target 核对 M.uid、原 Pod UID、范围、组、Role 和实例身份。Hash 禁止按 Index 名字或保护前的同名注解续删，模板和插件不得注入或传播标记。标记是对应 **Pod UID** 的删除意图。仅凭相同组名、实例名或范围值不能扩大它。
 
 | 观察点 | 当前进程 | 换主或重启后 |
 | --- | --- | --- |
@@ -86,8 +88,12 @@
 
 ## 5. 驱逐、权限与可观测性
 
-[现有驱逐 ConfigMap](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/eviction_handler.go#L213-L301)只保存原有驱逐预约。启用时，根在授权前把有效预约、带标记的退出、终止和实际不可用按生效单元去重，webhook 也应按可见损失核算。不把普通发布、补建和批次进度写进去。未启用驱逐保护时无需为 Count 建立此对象。进程间的读取和写入不是原子操作，同时驱逐和滚动仍有竞争窗口。看到额外损失即停发不安全动作。
+[现有驱逐 ConfigMap](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/eviction_handler.go#L213-L301)只保存原有驱逐预约。启用时，根在授权前把有效预约、带标记的退出、终止和实际不可用按生效单元去重，webhook 也应按可见损失核算。不把普通发布、补建和批次进度写进去。未启用驱逐保护时无需为 Hash 建立此对象。进程间的读取和写入不是原子操作，同时驱逐和滚动仍有竞争窗口。看到额外损失即停发不安全动作。
 
-在 [Count 启用前](migration.md)建立独立于驱逐开关的写保护，覆盖 MS 迁移和版本字段、子对象身份及内部删除和原地标记。核对受管字段的写者、原值和新值，防止模板伪造删除意图。不阻止合法外部删 Pod 或 owner GC。无法验证的标记只触发隔离和事件，不授予删除权。
+**两路都必须保护预约归属。** [当前跟踪 ConfigMap 按 MS 名创建，owner 不同会重置数据](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/eviction_handler.go#L764-L834)。为兼容现有预约保留原名，但关闭自动改绑和清空。每次尝试先校验实时 MS UID、模式、Pod UID 与 controller owner，写入时还要校验 ConfigMap 的原 UID、owner 和 RV。发生冲突从头重读。若同名对象已属不同 UID，禁止更新、重置或删除它，返回可重试的拒绝和诊断，等旧对象 GC 或核实归属后处理。对旧对象还在清理的同名新 MS，可能暂时无法驱逐。迟到的旧请求不能覆盖新预约。此安全约束也适用于 Index。
+
+Hash 在[重查可用性](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/eviction_handler.go#L494-L517)时按实际应用历史核齐必需成员。所有幸存者 Ready 仍可能缺 worker。此时不因幸存者就绪提前释放预约，预约到期也要独立计算真实损失。两组最低可用数为 1，若一组只剩 Ready 的 entry 且应有 worker，不能再放行另一健康组的新损失。
+
+在 [开放 Hash 创建前](migration.md)建立独立于驱逐开关的写保护，覆盖 MS 版本字段、子对象身份及内部删除和原地标记。核对受管字段的写者、原值和新值，防止模板伪造删除意图。不阻止合法外部删 Pod 或 owner GC。无法验证的标记只触发隔离和事件，不授予删除权。
 
 建议对可观察的退化恢复发去重事件，写明作用域、可用证据、保留或清理的资源与补建依据。例如 `RecoveryEvidenceMissing` 说明“只观察到缺员，按已应用版本补齐”。这不是判定曾发生故障。完全无痕的旧身份无法逐一报告。观测重启后的补缺次数、PG 重建、迟到超量和阻塞原因，不将事件用作恢复凭证。

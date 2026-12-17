@@ -4,7 +4,7 @@
 
 **目标基线**为 [Kthena a8e74f660](https://github.com/volcano-sh/kthena/tree/a8e74f66063ed0e679f0800dc69d3023e9d26a83)。本章给出组件边界、数据流、实现顺序和约束。后续章节定义算法、状态转移和异常路径。建议的接口用于划分责任，不宣称已有同名代码。
 
-## 1. 设计边界
+## 1. 一个入口，两套独立的 reconcile
 
 一个 ModelServing（MS）管理零到多个 ServingGroup（SG）。每个 SG 包含多个命名 Role，每个 Role 可以有多个实例。一个实例包含一个 entry 和 W 个 worker，rank 依次为 0…W。g 指逻辑组身份，r 指逻辑实例身份。g 和 r 只在所属父级内有意义，身份先绑定 MS UID。
 
@@ -18,7 +18,39 @@ ModelServing ── owner ──► Pod、PodGroup、受管 Service、Controller
          └── g2 ── …
 ```
 
-**一个根写者，两种换版范围，一套配额。** SG 模式只在根的 SG 池换版。Role 模式只在每个保留组的同名 Role 池换版。父组扩缩与子实例调量仍须执行，不能用非生效层的滚动预算。原生对象切到 Count 后不再恢复序号。LWS 适配和明确保留序号的对象继续走兼容规划器。所有模式用同一事件入口、同一授权点和同一回执路径。升级顺序见[接管章节](migration.md)。
+**一次分派决定整次调用。** 事件入口只记录事实。Q0 以 `(namespace, name, MS UID)` 排队并串行处理同一根。核对完当前对象后，根据 `spec.replicaIdentity` 的有效值，只调用一个实现。两者互不调用。对同一个 UID 的所有 generation 都使用同一个实现。
+
+```text
+Reconcile(key, facts):
+    ms, guard = ReadAndFence(key)                # UID、删除、选主、读错误
+    binding, dispatch = Route(binding, ms, guard)
+    switch dispatch:
+      Stop:  return ForgetOldUID(key)
+      Hold:  return ReportAndRecheck(key)
+      Index: return index.Reconcile(ms, facts)
+      Hash:  return hash.Reconcile(ms, facts)
+```
+
+`Route` 的非业务输出详见[分派 DFA](state-machine.md)。`Hold` 只记诊断、退避和重读，保留脏事实。不能把任一分支的失败转给另一分支尝试。删除时间戳出现后停止发新业务请求，保留原 owner GC 语义。相同名字的新 MS 另起一个键。网络回执绑定原 UID、原分支和操作身份。重试一律重新进 Q0。
+
+| 责任 | 共用 | Index | Hash |
+| --- | --- | --- | --- |
+| 接收与并发 | 一组 informer、owner UID 索引、不可变原始事件、根排队和单飞、租约与失效通知 | 将事实送入旧数据结构，消费旧宽限与重试 | Q1–Q3 只保存本分支子工作，按层汇总 |
+| 规划 | 可共用纯模板规范化和无状态工具 | 原序号保护、填洞、临时副本、恢复、协调和限额 | 版本份数、预算、依赖、执行和回执均由 Hash 管理 |
+| 副作用 | 客户端、身份及 UID/RV 安全检查、通用观测设施 | 原命名、插件、PG、Service、状态、历史和 selector | 新 ID、单元生命周期、保护标记、独立状态投影、代表选择 |
+| 进程内状态 | 只共享入口及生命周期所需的键和原始事实 | 独立的缓存、动作和退避数据 | 独立的快照、预算、候选、预期和批次 |
+
+### 1.1 Index 只做必要的接线与安全隔离
+
+1. 保留[现有调谐主干](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/model_serving_controller.go#L741-L815)和序号业务规则。将启动全量扫描、新旧对象更新、Pod tombstone、宽限到期等输入先交给 Q0。不能在登记 watch 时给两套 handler 各自放行。原始事件保留旧新快照、学习到的时间和 UID，不能只存一个“有变化”的位。
+2. 把[更新时的 PG 清理和 Pod 回调](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/model_serving_controller.go#L301-L534)、[宽限后的删除](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/model_serving_controller.go#L2297-L2440)等副作用移到 Index 分支内部。按原事件次序重放必要事实，做 UID、当前状态和宽限核验，再调用原路径。锁外超时只送到期事实，清理必须检查 owner 和删除前提，禁止[仅按 MS 名清 PG](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/podgroupmanager/manager.go#L417-L449)。核实原 UID 后才允许插件、历史 GC、status 或子对象写入。
+3. 旧缓存[按名字索引](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/datastore/store.go#L54-L78)，[旧根删除](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/model_serving_controller.go#L350-L367)也需核对代际。在 Index 内按 MS UID 隔离缓存、宽限和待办，Stop 只能取消、回收本代。失租再获选时使用新的本地任期，旧任期的回执不能在新任期登记许可。
+4. 保留原分区、临时位、协调进度、恢复策略和状态含义。接线改变时序，须通过相同事件序列对比和实机回归。不得为复用 Hash 的执行器改变旧逻辑。**不要求 Index 满足 Hash 的一轮一类、按份数主动回滚或新状态互斥承诺。**
+5. 单独的驱逐准入按实时 MS 身份选本分支的计数和预约解释。共用入口可做语法和权限校验，不得从准入发起任何一套业务 reconcile。控制器只通过 Q0 接收预约变化。两路受[预约 UID 保护](lifecycle.md)约束。计数、状态、插件和清理逻辑禁止互相兜底。
+
+### 1.2 Hash 内部的职责
+
+下面各节仅展开 `hash.Reconcile`。两种滚动粒度共用一套数量计算。整组滚动只在根的 SG 池换版。Role 滚动只在每个保留组的同名 Role 池换版。父组扩缩和子实例调量仍须执行，不借非生效层的滚动预算。两层规划和根授权都不需要读取 Index 规划结果。
 
 | 责任 | 唯一负责者 | 必须拒绝的越界行为 |
 | --- | --- | --- |
@@ -51,7 +83,7 @@ Pod、PG 和 Service 的并集保留零 Pod 候选。完整实物核验后才认
 watch / 回执 / 到期
           │ 合并原 UID 和受影响范围
           ▼
-Q0  MS UID ── 只读快照 ──► Q1 组 ──► Q2 同名 Role ──► Q3 实例
+Q0  选 Hash ─ 只读快照 ──► Q1 组 ──► Q2 同名 Role ──► Q3 实例
           ▲                    ◄── 逐层汇总损失、份数和候选 ──┘
           │
           └── 根选动作类 → 模拟预算 → 最后核验 → 受限执行
@@ -65,14 +97,14 @@ Q0 是唯一可调度的根队列。Q1…Q3 是按需分配的脏键集合和有
 
 1. 由 owner UID 归并事件。更新事件对新旧父键都标脏。删除 tombstone 保留可验证的原身份，无法解码时只触发关联范围的重新清点。不能凭名称猜删除对象。根暂停写期间仍接收事件。
 2. 入口短锁仅覆盖合并事实和交换缓冲区。worker 取走一批后，后到的事件进入下一批。完成时按 workqueue 的 dirty/processing 机制重新排队。对多个到期项只安排最早一次唤醒，到期重算最新 policy、grace 和 UID。
-3. 重读 MS 和必要对象，按[迁移规则](migration.md)选择唯一解释方式。首先识别有证据的操作、终止、待确认请求和驱逐预约，再由底向上聚合版本和健康。没有证据的缺员只报补缺。失租、旧根、缓存和身份错误按[守卫顺序](state-machine.md)截断。
+3. Q0 依据[模式字段](migration.md)完成分派后，Hash 直接使用已核验的 MS 和本批事实，读取必要对象。首先识别有证据的操作、终止、待确认请求和驱逐预约，再由底向上聚合版本和健康。没有证据的缺员只报补缺。失租、旧根、缓存和身份错误按[守卫顺序](state-machine.md)截断。
 4. 在同一观察结果上生成所有合法候选，先定父组保留和退出集合。先去掉与已授权操作冲突的候选，再选动作。没有合法动作时记录首个可解释原因和可唤醒条件。等待 finalizer 的范围不阻止无冲突的其他操作。
 
 ### 3.2 一轮只做一类业务动作
 
 | 首个可执行类别 | 范围 | 允许的副作用 |
 | --- | --- | --- |
-| Bind | 交接、历史、独立 Role 晋升 | 受管元数据、历史或代表交接。不得夹带实例替换 |
+| Bind | 版本、代表、独立 Role 晋升 | 受管元数据、历史或代表调整。不得夹带实例替换 |
 | Resume | 可证的已发操作、已标成员、必要清理 | 继续相同范围，结果未知时先核查，不能追加成员。独立续办须给可执行的调量让出轮次 |
 | Scale | 新池、显式清空、净增或净减 | 增加实际不足的份数，或按新目标处理超量，父退出优先于子操作 |
 | Repair | 必需 rank 缺失、已确认故障、辅助物缺失 | 仅在受损范围处理。标记过的原 UID、可安全退出的单元和实际故障分别判断 |
@@ -107,7 +139,7 @@ Publish(observedView, verifiedOutcomes) -> conditions, nextWakeup
 1. 算一次最新配额。稳定历史为 A，目标为 B。模板独立时 `D[A]=P`、`D[B]=N−P`。同版归并，初建无基线全用目标。其他已知过渡版目标为零，仍可提供健康和依赖。三版并存时直接换到最终缺口，不恢复中间版本。
 2. 先用全部在场成员和当前进程可核实的请求计算物理占用、可用下限、总退出许可和健康退出许可。删除中的实例仍占物理空间。每次健康损失只扣一次，错误身份只保守计费。依据实际缺口执行先建、先退或原地更新。
 3. SG 模式在根池执行同一规划器，子 Role 的数量按所在组的应用历史落实。Role 模式先确定父级组数，再按组逐个规划同名 Role 池。依赖拓扑和 maxSkew 是候选合法性条件。无合法路径时报告阻塞，不凭空借用另一层额度。
-4. 精确配比、必要成员 Ready、无过渡版及相关在途才能到达分区或全量终点。缩零不晋升。跨模式切换先核销已知请求，再按最新作用域计算，旧模式的临时身份没有保留义务。
+4. 精确配比、必要成员 Ready、无过渡版及相关在途才能到达分区或全量终点。缩零不晋升。合法变更滚动粒度时先核销已知请求，再按最新作用域计算。副本身份保持 Hash。
 
 数值定义、反例、协调尾批和固定配额下界在[数量算法](rollout.md)。逐项输入、可观测事件及禁止动作由[字段契约](contract.md)和[复合契约](scenarios.md)约束。
 
@@ -128,6 +160,8 @@ N=3，P=0，U=0，S=1。已有 3A 和 1 个正在创建的 B。当前唯一 B �
 
 ## 6. 交付、升级与回退
 
-先使事件入口只记录事实，将规划器与执行器分离，在 Legacy 上做只读影子比较。随后引入 Count 的判据、统一版本池和受保护身份，只对明确的新对象生效。旧对象在下一次模板发布直接走同一算法。对 LWS、内置自动扩缩、插件、驱逐和零规模的兼容检查在开启新写者前完成。回退到双读版本不需要为身份再滚一轮。详细路径见[兼容](migration.md)和[验证](verification.md)。
+建议将分派器、Index 和 Hash 组织为三个单向依赖的模块，分派器注入两套 handler，两个业务模块之间禁止 import。只提取实际语义相同的无状态函数。撤下 Index 时应只需移除注册、旧模块、专属依赖和经过独立评审的 API 兼容逻辑，Hash 规划和状态无需改动。
+
+先验证仅调整入口后的 Index 行为，再让新建的 Hash 对象接受小流量。不要在存量 MS 上运行会写入的新路径。对 LWS、自动扩缩、插件、驱逐和零规模的检查在开放 Hash 前完成。回退和弃用条件见[升级与迁移](migration.md)和[验证](verification.md)。
 
 实施验收同时要求旧目标的行为差异有解释、没有双写入口、同一 key 不并发授权、真实副本路径可观测、相同场景的 API 写量和排队延时有基线对照。设计中的上限是可调的初值。是否真的减少了锁等待、冲突和调谐时长，按[简化评估](simplification.md)中的可证伪指标判断。
