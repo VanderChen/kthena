@@ -1,15 +1,15 @@
 # 整体调谐是否变简单了
 
-[总览](README.md) · [对外状态](states.md) · [复合场景](scenarios.md) · [接管](migration.md) · [数量与预算](rollout.md) · [生命周期](lifecycle.md) · [分层队列与 DFA](state-machine.md) · [验证](verification.md)
+[总览](README.md) · [对外状态](states.md) · [复合场景](scenarios.md) · [创建与兼容](identity.md) · [数量与预算](rollout.md) · [生命周期](lifecycle.md) · [分层队列与 DFA](state-machine.md) · [验证](verification.md)
 
-**整体只部分达成。** 对比当前基线，短期增加一套业务调谐和回归矩阵。对比前一版提案，去掉了旧身份混排、发版时决定是否转换、持久化切换标志、重算旧配比和重贴存量代表标签的工作。风险从业务发版时的隐式迁移转到运维方可以独立安排的容量和切流决策。
+**整体只部分达成。** 两套业务调谐各自承担一种身份，Index 继续维护已有行为。模式的唯一事实源是创建时确定的字段，更新受不可变校验保护。Q0 只做一次无状态分派，去掉了旧稿的六态绑定机和相关的进程内记录。对新建的 Hash 对象，两层数量算法和动作选择可以独立测试。
 
 | 衡量范围 | 设计上可以确认 | 仍要付出的成本 |
 | --- | --- | --- |
 | 所有对象 | 一份事实入口、一个可调度根键、同 UID 单飞、一次分派 | 旧回调移入队列有时序风险，需要双版本对照。两种处理器共享资源仍会互相影响延迟 |
 | Index | 兼容逻辑可以独立冻结和移除，不需要理解 Hash 的版本和状态 | 仍保留两层序号、补洞和临时位。原算法内部的复杂度没有下降 |
 | Hash | 两层共用一个份数算法，根统一授权。固定三副本例少一次模型冷启动 | 分层预算、跨重启退化、标记保护、代表选择和协调仍有成本 |
-| 发布与维护 | 模式由 spec 唯一决定，不维护一套跨模式滚动协议 | Index 退出前须维护两套回归和漏洞修复。代码量、吞吐、锁等待和尾延迟要实测 |
+| 发布与维护 | 同一 UID 始终进入相同分支，选择逻辑集中在一个入口 | Index 退出前须维护两套回归和漏洞修复。代码量、吞吐、锁等待和尾延迟要实测 |
 
 ## 1. 逐项对照之前的目标
 
@@ -18,12 +18,12 @@
 | 原问题及出处 | 本次能够简化的部分 | 判断与保留成本 |
 | --- | --- | --- |
 | [005 核心状态机](https://github.com/VanderChen/kthena/blob/549581a8c02ca51b8eafcafb4fff49cb26712745/docs/proposal/modelserving-rollout-final/07-core-state-machine.md) 要求能单独读懂 Recreate，隔离 InPlace | 两层共用实例分类和目标差额，原地更新只向预算提供一份已占用、未可用的目的版 | **部分达成**。镜像生效、历史、半次更新、超时和改回 Recreate 后的续办仍需专门规则。005 曾希望尽量保序，此偏好在 Hash 中明确让位于可互换性 |
-| [007 的 J1–J8](https://github.com/VanderChen/kthena/blob/452abe1edee2e557c59b7d8558fdc48a3e62e520/docs/proposal/modelserving-state-machine-v3-v4/02-dfa-criteria-and-tradeoffs.md) 要求相同观察唯一决策，检验中断后的行为 | [四张转移表](state-machine.md)分别回答模式、动作类别、单元状态和单笔写结果。候选有全序，未知回执有明确去向 | **有限控制在设计上满足，跨重启的强判据未满足**。007 的 J1/J2 要求仅凭持久快照和时间决定可发动作。本版还使用已见丢失、预约和让出记录。换主后相同实物可以产生不同动作 |
+| [007 的 J1–J8](https://github.com/VanderChen/kthena/blob/452abe1edee2e557c59b7d8558fdc48a3e62e520/docs/proposal/modelserving-state-machine-v3-v4/02-dfa-criteria-and-tradeoffs.md) 要求相同观察唯一决策，检验中断后的行为 | [入口分派表及三张内部状态表](state-machine.md)分别回答分支、动作类别、单元状态和单笔写结果，另有[对外投影](states.md)。候选有全序，未知回执有明确去向 | **有限控制在设计上满足，跨重启的强判据未满足**。007 的 J1/J2 要求仅凭持久快照和时间决定可发动作。本版还使用已见丢失、预约和让出记录。换主后相同实物可以产生不同动作 |
 | [011 两级重建](https://github.com/VanderChen/kthena/blob/8ee0f980381e581d0edc55b1c80021dbf9316560/docs/proposal/modelserving-unit-state-discussion.zh-CN.md)、[012 一项事实一个来源](https://github.com/VanderChen/kthena/blob/39b1ccfcb826e5c5eb868d4facede15e0d2e5ad1/docs/proposal/modelserving-state-machine-optimization.zh-CN.md)与 [#2148](https://github.com/volcano-sh/kthena/issues/2148) 的持久化成本 | 保留 MS owner。没有新增 SG/Role 控制器、逐实例 status 表或批次日志。历史解码模板，存活对象证明成员，标记只授权原 UID | **部分达成**。省去子对象交接和成员表同步，增加一个 spec 字段、各 Role 稳定引用、逐 Pod 标记及可信写入保护。无法从零 Pod 证明原组应保留。只标一部分就换主时无法承诺整组续删 |
 | [016 调谐重整](https://github.com/VanderChen/kthena/blob/72a07d3a383cd964279e0730eb669ac7e08b453c/docs/proposal/modelserving-rollout-management.zh-CN.md)和 [#2148 的分层队列建议](https://github.com/volcano-sh/kthena/issues/2148#issuecomment-7441230474)要求统一入口、改量优先、一轮一类 | Q0 按 MS UID 作最终决定。Q1–Q3 缩小重算范围、归并回执并物化已授权操作。可执行的独立扩缩优先于新换版 | **Hash 决策权在设计上满足，Index 仅统一了入口，时效未证**。必须先核清影响许可的旧动作。单个慢请求仍可能占用同一 MS 的 worker。拒绝新增动作和等待回执也要有唤醒条件 |
 | 018、019、020 追问谁承担退出损失、何时可以撤销和释放 | 同一投影区分有多少份、占多少物理空间、能服务多少份。首次标记明确失败则重算，未知先占用，确认退出仍占物理空间 | **单进程规则在设计上满足，跨进程部分达成**。外部驱逐和控制器授权之间没有原子提交，旧主已发送的请求也可能晚到 |
 | [023 五个滚动案例](https://github.com/VanderChen/kthena/blob/25839f3be199fd2872b5f9b55a1a21a852494887/docs/proposal/modelserving-rollout-cases-2148.md)要求解释保护区故障、混合布局、扩组和灰度停点 | 所有不可用单元参与扣减。驱逐和滚动共享按历史验证成员的规则。新老组依相同配额建 Role。停点与全量晋升分开 | **部分达成**。先满足保留组的即时扩容，随后整组换版时，仍可能先建 A 再建 B。实施后要验证 webhook 与控制器对同一批实物的判断一致 |
-| [024 副本身份](https://github.com/VanderChen/kthena/blob/1ae4c3950fac1fff0b3e2bb059deefbbf83fd1e1/docs/proposal/modelserving-replica-identity.md)和 [#2439](https://github.com/volcano-sh/kthena/issues/2439)要求两层去序号、保留已预热目标副本 | SG 和同组同名 Role 都按目标数减去已有及预约数。只退盈余版本，不需要指定谁是临时副本 | **Hash 设计满足，Index 保持原状**。放弃存量自动切换。严格物理上限已满时，3 → 2 → 3 仍须等退出。先选版本再选成本可能失去全局最优装箱 |
+| [024 副本身份](https://github.com/VanderChen/kthena/blob/1ae4c3950fac1fff0b3e2bb059deefbbf83fd1e1/docs/proposal/modelserving-replica-identity.md)和 [#2439](https://github.com/volcano-sh/kthena/issues/2439)要求两层去序号、保留已预热目标副本 | SG 和同组同名 Role 都按目标数减去已有及预约数。只退盈余版本，不需要指定谁是临时副本 | **Hash 设计满足，Index 保持原状**。存量扩组也继续使用序号。严格物理上限已满时，3 → 2 → 3 仍须等退出。先选版本再选成本可能失去全局最优装箱 |
 
 这里有一个容易混淆的区别。一次启动中，若控制器确实观察到 worker 被外部删除，`RoleRecreate` 会重建实例。换主后只见同一组幸存 Pod，缺员也可能来自初次创建未完成，此时只补缺。两次输入因可用证据不同而有唯一动作。**确定性仍成立，跨进程可复现同一历史决定的保证已缩小。** 这项取舍减少了需要写入的事实，同时把潜在的成员不兼容风险留给缺员恢复场景。验收要包含应用层重新入组能力。
 
@@ -57,7 +57,7 @@ git grep -nF 'utils.GetParentNameAndOrdinal(' a8e74f660 -- 'pkg/model-serving-co
 
 **读取与排队。** 分层队列能把单个 Ready 变化限制到相关实例及其依赖，但新目标、滚动粒度变化、身份冲突和接管仍会扩大读取范围。写批次上限约束不了同步读、插件阻塞和客户端限速。建议按工作类别分别统计每轮实时读取和耗时，能拆分的独立清理分批让出。安全复核无法完成时保留原占用，不能通过跳过复核来缩短延迟。
 
-**部署与运维。** 新增字段校验、标记保护、历史 watch 权限、新建放行和降级检查。若试迁，额外的 GPU、两份路由与跨对象回退由外部发布者管理。若一直保留 Index，就不能从代码中删除序号依赖，也不能假设用户已经解除固定 DNS 合同。
+**部署与运维。** 开放 Hash 创建前需完成字段校验、写保护、历史 watch 权限及写者兼容检查。之后每个根只分配自己一路的缓存和待办。分派器只读当前对象，不扫描子对象来猜测身份。Index 的序号和固定 DNS 依赖仍需维护。
 
 ## 4. 已有观测能说明什么
 
@@ -65,7 +65,7 @@ git grep -nF 'utils.GetParentNameAndOrdinal(' a8e74f660 -- 'pkg/model-serving-co
 
 | 证据与环境 | 已有观测 | 对本次验收的影响 |
 | --- | --- | --- |
-| 018《HA_REPORT.md》实验 A，Kind v1.35.0，双副本选主，`ffe9b81e` 与 `7ec69385` | 多 SG 和单大 SG 各 24 个未调度 Pod，各注入 200 次状态变化。两组业务非 Event 请求合计 1,800 → 403，成功 status 写均为 400 次 | 合并读取能显著影响此类热路径。不能推及真实滚动、跨对象切流或模型加载 |
+| 018《HA_REPORT.md》实验 A，Kind v1.35.0，双副本选主，`ffe9b81e` 与 `7ec69385` | 多 SG 和单大 SG 各 24 个未调度 Pod，各注入 200 次状态变化。两组业务非 Event 请求合计 1,800 → 403，成功 status 写均为 400 次 | 合并读取能显著影响此类热路径。不能推及真实滚动或模型加载 |
 | 019《REVIEW.md》第四节，`1c349f95`，fake client 限速 | 300 个退出 SG，无实存 PG。第三轮目标 301，在第 300 个 PG GET 后才尝试创建。burst=10，50 和 5 QPS 分别用时 5.806、58.006 秒 | 单写者仍会被串行读拖住。重放时单列同 MS 的等待与跨 MS 的进展。这是模拟客户端的结果 |
 | 019 的 Kind 反例及 020《RESULTS.md》，`1c349f95` → `40f81c0b` | 旧分支有首标被拒后误删、撤回缩容仍删、换版同时缩零残留。020 报告三例通过。598 个双过目录项的审计请求 85,976 → 82,587，历史 GET 30,571 → 31,645，status 冲突 142 → 170 | 入口收拢之后还要统一提交和释放点。该审计含 Event 和清理，未覆盖 PG。正式样本已排除插件和 Service 专项，不能证明全面兼容 |
 | 023《SCENARIOS.zh-CN.md》S3.4、S4.3，`a93d4235`，Kind 条件复现 | prefill 缩量与换主后健康 decode 也换 UID。另一例整组删除中断后换主，只换了部分成员 | 两例分别能检出多删和少删。需在原 UID、已标范围和当前需求三个维度复查，最终 Ready 相同仍可能有错 |

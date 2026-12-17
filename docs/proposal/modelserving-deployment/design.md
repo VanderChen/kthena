@@ -22,16 +22,21 @@ ModelServing ── owner ──► Pod、PodGroup、受管 Service、Controller
 
 ```text
 Reconcile(key, facts):
-    ms, guard = ReadAndFence(key)                # UID、删除、选主、读错误
-    binding, dispatch = Route(binding, ms, guard)
-    switch dispatch:
-      Stop:  return ForgetOldUID(key)
-      Hold:  return ReportAndRecheck(key)
-      Index: return index.Reconcile(ms, facts)
-      Hash:  return hash.Reconcile(ms, facts)
+    ms, guard = ReadAndFence(key)
+    if guard == Stop: return ForgetOldUID(key)
+    if guard == Hold: return ReportAndRecheck(key, facts)
+
+    switch ms.spec.replicaIdentity:
+      absent, Index: return index.Reconcile(ms, facts)
+      Hash:          return hash.Reconcile(ms, facts)
+      default:       return ReportAndRecheck(key, facts)
 ```
 
-`Route` 的非业务输出详见[分派 DFA](state-machine.md)。`Hold` 只记诊断、退避和重读，保留脏事实。不能把任一分支的失败转给另一分支尝试。删除时间戳出现后停止发新业务请求，保留原 owner GC 语义。相同名字的新 MS 另起一个键。网络回执绑定原 UID、原分支和操作身份。重试一律重新进 Q0。
+[分派表](state-machine.md)只读取本轮事实，不保存模式状态。`Stop` 结束原 UID 本轮工作，`Hold` 保留脏事实并安排重查。Q0 不判断对象是否新建，不决定版本、预算和恢复动作。只有被选中的分支解析自己的子对象、历史和回执。分支失败后只重排该 UID，绝不尝试另一分支。
+
+**创建校验和日常分派各做一次判断。** 准入层在创建 MS 时校验声明，在更新时比较前后有效值。Q0 每轮使用已存储的当前字段。模板发布、新增 SG、补建 Pod、缩零再扩、重启后首次观察都不构成 MS 创建。`replicaIdentity` 不进入两个 reconcile 的业务条件。
+
+删除时间戳出现后停止发新业务请求，保留原 owner GC 语义。同名的新 MS 另起一个键。网络回执绑定原 UID、原分支和操作身份。重试一律重新进 Q0。
 
 | 责任 | 共用 | Index | Hash |
 | --- | --- | --- | --- |
@@ -97,7 +102,7 @@ Q0 是唯一可调度的根队列。Q1…Q3 是按需分配的脏键集合和有
 
 1. 由 owner UID 归并事件。更新事件对新旧父键都标脏。删除 tombstone 保留可验证的原身份，无法解码时只触发关联范围的重新清点。不能凭名称猜删除对象。根暂停写期间仍接收事件。
 2. 入口短锁仅覆盖合并事实和交换缓冲区。worker 取走一批后，后到的事件进入下一批。完成时按 workqueue 的 dirty/processing 机制重新排队。对多个到期项只安排最早一次唤醒，到期重算最新 policy、grace 和 UID。
-3. Q0 依据[模式字段](migration.md)完成分派后，Hash 直接使用已核验的 MS 和本批事实，读取必要对象。首先识别有证据的操作、终止、待确认请求和驱逐预约，再由底向上聚合版本和健康。没有证据的缺员只报补缺。失租、旧根、缓存和身份错误按[守卫顺序](state-machine.md)截断。
+3. Q0 依据[模式字段](identity.md)完成分派后，Hash 直接使用已核验的 MS 和本批事实，读取必要对象。首先识别有证据的操作、终止、待确认请求和驱逐预约，再由底向上聚合版本和健康。没有证据的缺员只报补缺。失租、旧根、缓存和身份错误按[守卫顺序](state-machine.md)截断。
 4. 在同一观察结果上生成所有合法候选，先定父组保留和退出集合。先去掉与已授权操作冲突的候选，再选动作。没有合法动作时记录首个可解释原因和可唤醒条件。等待 finalizer 的范围不阻止无冲突的其他操作。
 
 ### 3.2 一轮只做一类业务动作
@@ -158,10 +163,10 @@ N=3，P=0，U=0，S=1。已有 3A 和 1 个正在创建的 B。当前唯一 B �
 
 倒数第二行只补实际净缺口，没有同时启动替换。若在场的 4 份都已是 B，剩余终止物来自纯缩容且没有其他换版需求，S 有效值为零。此时物理上限只有 6，先补 1B，等终止物消失后再补最后 1B。此取舍见[决策记录](decisions.md)。
 
-## 6. 交付、升级与回退
+## 6. 模块边界与交付
 
 建议将分派器、Index 和 Hash 组织为三个单向依赖的模块，分派器注入两套 handler，两个业务模块之间禁止 import。只提取实际语义相同的无状态函数。撤下 Index 时应只需移除注册、旧模块、专属依赖和经过独立评审的 API 兼容逻辑，Hash 规划和状态无需改动。
 
-先验证仅调整入口后的 Index 行为，再让新建的 Hash 对象接受小流量。不要在存量 MS 上运行会写入的新路径。对 LWS、自动扩缩、插件、驱逐和零规模的检查在开放 Hash 前完成。回退和弃用条件见[升级与迁移](migration.md)和[验证](verification.md)。
+先验证仅调整入口后的 Index 行为，再验证显式创建的 Hash 对象从零副本、初建到正常滚动和恢复的全周期。两套处理器可以分别注入测试替身。对每类根事件断言调用次数、目标 UID、错误返回与重排，另一处理器的调用与写入次数均须为零。详见[创建与兼容](identity.md)和[验收](verification.md)。
 
 实施验收同时要求旧目标的行为差异有解释、没有双写入口、同一 key 不并发授权、真实副本路径可观测、相同场景的 API 写量和排队延时有基线对照。设计中的上限是可调的初值。是否真的减少了锁等待、冲突和调谐时长，按[简化评估](simplification.md)中的可证伪指标判断。

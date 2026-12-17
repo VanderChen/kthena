@@ -1,6 +1,6 @@
 # 三 · 身份、生命周期与重启恢复
 
-[总览](README.md) · [兼容](migration.md) · [数量与预算](rollout.md) · [DFA](state-machine.md) · [验证](verification.md)
+[总览](README.md) · [兼容](identity.md) · [数量与预算](rollout.md) · [DFA](state-machine.md) · [验证](verification.md)
 
 本章只适用于 Hash。Index 按[原身份契约](contract.md)独立管理已有工作负载。模式由不可变 spec 确定，与下述故障恢复证据分开处理。任何一方都不认领另一方的资源。
 
@@ -94,6 +94,6 @@
 
 Hash 在[重查可用性](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/eviction_handler.go#L494-L517)时按实际应用历史核齐必需成员。所有幸存者 Ready 仍可能缺 worker。此时不因幸存者就绪提前释放预约，预约到期也要独立计算真实损失。两组最低可用数为 1，若一组只剩 Ready 的 entry 且应有 worker，不能再放行另一健康组的新损失。
 
-在 [开放 Hash 创建前](migration.md)建立独立于驱逐开关的写保护，覆盖 MS 版本字段、子对象身份及内部删除和原地标记。核对受管字段的写者、原值和新值，防止模板伪造删除意图。不阻止合法外部删 Pod 或 owner GC。无法验证的标记只触发隔离和事件，不授予删除权。
+在 [开放 Hash 创建前](identity.md)建立独立于驱逐开关的写保护，覆盖 MS 版本字段、子对象身份及内部删除和原地标记。核对受管字段的写者、原值和新值，防止模板伪造删除意图。不阻止合法外部删 Pod 或 owner GC。无法验证的标记只触发隔离和事件，不授予删除权。
 
 建议对可观察的退化恢复发去重事件，写明作用域、可用证据、保留或清理的资源与补建依据。例如 `RecoveryEvidenceMissing` 说明“只观察到缺员，按已应用版本补齐”。这不是判定曾发生故障。完全无痕的旧身份无法逐一报告。观测重启后的补缺次数、PG 重建、迟到超量和阻塞原因，不将事件用作恢复凭证。

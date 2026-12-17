@@ -77,7 +77,7 @@ Progressing ── 开始版本替换 ────────────►│
 
 - MS 根 worker 是唯一 status 写者。按 UID、resourceVersion 和 generation 核对，旧快照不得覆盖新一代。同步 `status.observedGeneration` 和本控制器更新的各条件的 `observedGeneration`。后者表示已处理，不能用来证明成功。只有 Status 真值变化才推进 `lastTransitionTime`。Reason、Message 和计数变化仍可写入。全字段语义不变则不写。
 - [协调条件](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/role_rolling_update_coordinator.go#L266-L301)独立投影。协调未启用且原来没有此条件时不补写。因为依赖或偏差没有合法下一步时置 True 并给出首个稳定的阻塞 reason。可前进置 False/ProgressAvailable，达到分区或全量终点后置 False/RolloutComplete。沿用[协调准入对 reason 的判断](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/role_coordination_validator.go#L271-L329)，不能把因缺空间等待简单报告成协调完成。消息最多 512 个字符，给出首个受阻组、Role、版本及实际值和上限。
-- 阻塞、故障、不可调度和回滚不新增主条件。单个 Pod 不可调度时按实际影响更新 `unschedulableReplicas`，不把不能服务的同一组计入 `availableReplicas`。有关计数和混版见[状态投影](migration.md)。
+- 阻塞、故障、不可调度和回滚不新增主条件。单个 Pod 不可调度时按实际影响更新 `unschedulableReplicas`，不把不能服务的同一组计入 `availableReplicas`。有关计数和混版见[状态投影](identity.md)。
 - [ModelBooster 当前读取 Available](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-booster-controller/controller/model_booster_controller.go#L233-L252)。实现前应按[决策记录](decisions.md)明确零副本含义，并验证只读一个条件的下游。
 
 ## 4. 具体怎么走
@@ -98,16 +98,15 @@ Progressing ── 开始版本替换 ────────────►│
 | 已有可用状态，LIST 失败 → 恢复读取 | Wait → Observe | 沿用旧值且不推进 generation，下一次可信观察再投影 |
 | MS 被删除或同名新建 | Stop，旧 UID 机停止 | 不写 Deleted 条件。新 UID 单独初始化 |
 
-## 5. 还有哪几台内部状态机
+## 5. Hash 的四张状态表
 
-分派机覆盖全部对象，其余四张表仅描述 Hash。对外仍然只有上面的三种 Hash 主状态。下表按单台机器计数，不能把各台机器的状态数相加当作 MS 的 phase 数。
+Q0 只读当前对象并选择一个 reconcile，不维护分派阶段。下列四张表都属于 Hash。对外只有上面的三种主状态。下表按单台机器计数，不能把各台机器的状态数相加当作 MS 的 phase 数。
 
 | 机器 | 状态 | 管理者与粒度 |
 | --- | --- | --- |
 | Public | 3 个主状态和 1 个未上报初始值 | 每个 MS 一份。只投影条件 |
-| 入口分派 | Discover、Index、IndexHold、Hash、HashHold、Stop，共 6 个 | 每个 MS UID 每次持有领导权期间一份。重读 spec 选路，隔离态不写业务资源 |
 | 根调谐 | Observe、Bind、Resume、Scale、Repair、Roll、Wait、Full、Partition、Zero、Stop，共 11 个 | 每个 MS 同时只有一个根 worker。Observe 选择一个动作类，工作后经 next 回到 Observe，Stop 吸收 |
 | 单元 | Scan、Reserve、Build、Unready、Ready、Lost、Patch、Marked、Drain、Cleanup、SealGuard、Guard、Gone，共 13 个 | 每个 g 或 r 独立分类。没有子级写入授权。换主重新 Scan |
 | 写请求 | New、Sent、Accepted、Doubt、Check、Applied、Rejected，共 7 个 | 每个进程内请求。Accepted 等待实物，Doubt 保守占用。Applied 和 Rejected 终止本次请求 |
 
-四张内部完整矩阵及输入优先级见[内部状态机](state-machine.md)。同一轮可以出现“对外正在发布，根决定优先扩容，一个实例正在退出，某次 DELETE 已受理”这四个同时成立的事实。
+入口分派表、三张内部完整矩阵及输入优先级见[内部状态机](state-machine.md)。同一轮可以出现“对外正在发布，根决定优先扩容，一个实例正在退出，某次 DELETE 已受理”这四个同时成立的事实。

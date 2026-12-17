@@ -15,9 +15,9 @@ creation-date: 2026-12-16
 
 ## 摘要
 
-**存量负载继续使用 Index。** 升级控制器、更新镜像、调整 partition、扩缩乃至缩零再拉起，都不会改变同一 ModelServing 的副本身份规则。新建对象可显式选 `spec.replicaIdentity: Hash`，让两层副本按版本份数管理。两种模式各有独立的 reconcile，事件由同一个根队列分派。
+**Hash 只能在新建 ModelServing 时显式选择。** 升级前未声明模式的对象以及新建时省略 `spec.replicaIdentity` 的对象都走 Index。对同一个 UID，升级控制器、换主、更新模板、调整 partition、扩缩或缩零再拉起都不会改变模式。
 
-本次修订撤销“下一次正常发布自动切换”的方案。对 1,024 卡的服务，升级控制面无需同时验证新命名、故障恢复和缩容语义。业务方可一直沿用原发布流程，或[另建一个最小可调度组，验证后分批切流](migration.md)。
+两套 reconcile 共用一个事件入口。每轮根据当前 MS 的不可变字段选定一条路径并直接返回。已创建的 Hash 对象后续一直由 Hash 处理。本期不设计存量迁移。
 
 [详细设计](design.md) · [字段与语义契约](contract.md) · [复合行为契约](scenarios.md) · [ModelServing 状态图与转移表](states.md) · [简化评估](simplification.md) · [决策记录](decisions.md)
 
@@ -25,17 +25,17 @@ creation-date: 2026-12-16
 
 [#2439](https://github.com/volcano-sh/kthena/issues/2439) 讨论序号是否仍属于业务身份。例子是三个 A 借一个位置更新到 B。目标已经完整就绪后，按序号归位还可能多启动一次模型。[#2148](https://github.com/volcano-sh/kthena/issues/2148) 讨论不同入口如何共享预算，以及控制器重启后怎样识别损失。两者都要求同一份容量只有一个决策者。
 
-1. 作为负载使用者，我可以独立安排控制面升级、模型发版和身份迁移。仅升级不增加业务 Pod 删建。已开始的 Index 发布按原规则走完。
+1. 作为负载使用者，我可以独立安排控制面升级和模型发版。仅升级不增加业务 Pod 删建。已开始的 Index 发布按原规则走完。
 2. 作为 Hash 发布负责人，可以按稳定版份数灰度、主动回滚、连续发版。因预算、依赖或协调偏差不能前进时，能从条件和事件判断原因。
 3. 作为 Hash 运维人员，可以在发布中扩缩而无需等整轮结束。控制器重启后按可信证据恢复，能确认哪些 UID 将继续删除，哪些成员只会补齐。
 4. 作为维护者，可以对相同输入重放下一步。Hash 的根授权点覆盖两层预算和所有主动写，确定性通过完整状态表和事件序列检查。
 
 ## 提案
 
-### 一个字段选择一整套行为
+### 一个字段选择副本身份
 
 ```yaml
-# 新建 ModelServing 的 spec 片段。省略 replicaIdentity 时使用 Index
+# 新建原生 ModelServing 的 spec 片段。省略 replicaIdentity 时使用 Index
 spec:
   replicaIdentity: Hash
   replicas: 1
@@ -49,7 +49,7 @@ spec:
 | surge | 已标记临时位按原流程归位、回收 | 只表示容量，合格的新实例一直保留 |
 | 后续维护 | 兼容维护，计划弃用，仍可日常发版和恢复 | 承接新的调谐能力 |
 
-字段在 ModelServing（MS）创建时确定，对该 UID 的所有 ServingGroup（SG）和 Role 同时生效。不能在同一对象上改模式，也没有按名称推导、按版本切换或自动接管的阶段。`rolloutStrategy.type` 仍只选择整组或按 Role 的滚动粒度。参照 [LWS 的组身份](https://lws.sigs.k8s.io/docs/concepts/leaderworkerset/group-identity/)和[入口分派](https://github.com/kubernetes-sigs/lws/blob/v1.1.0/pkg/controllers/leaderworkerset_controller.go#L172-L216)，[选型记录](decisions.md)说明两层身份和分区的区别。
+字段在 ModelServing（MS）创建时确定，对该 UID 的所有 ServingGroup（SG）和 Role 同时生效。只在创建时决定，不由名称、创建时间或版本推断。`rolloutStrategy.type` 仍只选择整组或按 Role 的滚动粒度。参照 [LWS 的组身份](https://lws.sigs.k8s.io/docs/concepts/leaderworkerset/group-identity/)和[入口分派](https://github.com/kubernetes-sigs/lws/blob/v1.1.0/pkg/controllers/leaderworkerset_controller.go#L172-L216)，[选型记录](decisions.md)说明两层身份和分区的区别。
 
 ### Hash 的滚动与恢复
 
@@ -91,13 +91,13 @@ u 从第一轮就占一份 B。surge 只描述容量上限。旧实现有[恢复
 | 哪些字段、默认值、准入和运行行为会变 | [12 族字段契约](contract.md) |
 | 旧 runner 中的场景换成无序语义后怎么断言 | [55 个原编号场景和 10 个双模式对照用例](scenarios.md) |
 | 使用者看到哪些状态，为什么滚动中先执行扩容 | [Index 兼容与 Hash 三个主状态](states.md) |
-| 升级、千卡服务迁移、停在 Index 和控制器降级如何操作 | [一 · 模式选择与迁移](migration.md) |
+| 如何声明模式，升级后两类对象如何独立运行 | [一 · 创建与兼容](identity.md) |
 | 如何计算 P，何时可以多起、先删或原地改，A → B → C、反向滚动如何处理 | [二 · 数量、预算和依赖](rollout.md) |
 | 唯一 Pod 丢了如何定位 PG，第一次创建和重启续删怎么区分 | [三 · 身份、生命周期与重启恢复](lifecycle.md) |
 | 事件如何统一处理，谁能写，所有输入如何得到唯一下一步 | [四 · 分层队列与 DFA 转移表](state-machine.md) |
 | 重构具体消除了什么，哪些复杂度仍在 | [简化评估](simplification.md) |
 | 哪些方向已经选定，哪些默认行为仍需评审 | [决策与社区先例](decisions.md) |
-| 如何验收、灰度部署和回退 | [验证和交付](verification.md) |
+| 如何验收两路共存与控制器升级 | [验证和交付](verification.md) |
 
 ## 设计要点
 
@@ -143,12 +143,12 @@ Q0  MS UID             读取 replicaIdentity，仅分派一次
 | 无证据的离线丢失只补成员，应用可能无法重入 | 先验证真实模型的重新入组能力。不能接受此退化的工作负载保留兼容路径。记录最后一员丢失的对照场景 |
 | 多个写者或迟到请求跨过了最后一次检查 | 单活写者、UID/RV 约束、按实际损失停发和纠偏。保留竞争窗口测试和最差峰值，不能据此宣称多对象原子性 |
 | 规格复杂、写放大和大组阻塞 | 单一分派入口，Hash 读写分别限批。压测大量小组和少数大组，比较实际 API 请求、锁等待与扩容延时 |
-| 第一版同时保留有序和无序路径 | 两套逻辑各自演进，安全修复双路核查。按实际对象、依赖方和回退窗口决定何时删除 Index |
+| 第一版同时保留有序和无序路径 | 两套逻辑各自演进，安全修复双路核查。Index 的弃用和删除单独评审 |
 
 ## 备选方案、验收与交付
 
 保留纯有序算法最容易维持固定名称，但无法解决恢复序号造成的额外换版。按每个版本建立多层 ReplicaSet 会增加 owner 和交接成本。SG CR 可以自然承载组身份和生命周期，当前先保留恢复案例。把所有成员写入 MS.status 或恢复 ConfigMap 会增加写放大，同时需要保护跨资源状态的一致性。[选型记录](decisions.md)列出参考项目、代价及建议。
 
-先升级并验证 Index 行为对等，再小范围开放显式 Hash 创建，按服务决定是否分批迁移。验收覆盖分派和四张 Hash 状态表、逐事件契约、双版本 Kind 升级、回退与两种拓扑的成本。详见[验收计划](verification.md)。
+先核对存量 Index 在控制面升级后的行为，再验证从 CREATE 开始使用 Hash 的完整生命周期。覆盖准入、入口分派、四张 Hash 状态表、两路同集群运行、重启恢复和规模成本。详见[验收计划](verification.md)。
 
 **评估结论。** Hash 设计实现了按份数选版、统一授权和一轮一类。整个控制器简化只部分达成。兼容路径、可信标记、跨进程竞争和大组性能都有剩余成本，尚未证明实现更短或更快。

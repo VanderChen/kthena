@@ -1,10 +1,10 @@
 # ModelServing API 与可观察行为契约修订稿
 
-[总览](README.md) · [模式选择与迁移](migration.md) · [对外状态](states.md) · [复合场景](scenarios.md) · [版本与预算](rollout.md) · [身份与恢复](lifecycle.md) · [调谐与 DFA](state-machine.md) · [验收](verification.md)
+[总览](README.md) · [创建与兼容](identity.md) · [对外状态](states.md) · [复合场景](scenarios.md) · [版本与预算](rollout.md) · [身份与恢复](lifecycle.md) · [调谐与 DFA](state-machine.md) · [验收](verification.md)
 
-本稿规定双模式的目标行为，待评审。**沿用**指 [main @ a8e74f660](https://github.com/volcano-sh/kthena/tree/a8e74f66063ed0e679f0800dc69d3023e9d26a83) 的接口和约束，**修订**指 Hash 相对基线的差异，**新增**指新字段、保护或证据。API 的通用约束和 MIG 约束两路，API-05 的新零规模行为只适用于 Hash。IDX 单独定义 Index 的兼容边界。其余各族以 Hash 为适用对象，不反向改变 Index。编号用于关联场景、断言和评审意见。此稿不改写已有 runner 断言，也不代表候选版本已经通过验证。
+本稿规定双模式的目标行为，待评审。**沿用**指 [main @ a8e74f660](https://github.com/volcano-sh/kthena/tree/a8e74f66063ed0e679f0800dc69d3023e9d26a83) 的接口和约束，**修订**指 Hash 相对基线的差异，**新增**指新字段、保护或证据。API 的通用约束和 MODE 族适用于两路，API-05 的新零规模行为只适用于 Hash。IDX 单独定义 Index 的兼容边界。其余各族以 Hash 为适用对象，不反向改变 Index。编号用于关联场景、断言和评审意见。此稿不改写已有 runner 断言，也不代表候选版本已经通过验证。
 
-**对照范围。** runner 2.12 的 `docs/specs/modelserving-api-reference.zh-CN.md`，快照 `d62364daa5319748989dad5dc474b9ea237b4efa`。第 1 节对应 API，第 2–4 节对应 REV 和 ROL，第 5–7 节对应 CO、REC、EVI，第 8–10 节对应 SCH，第 11 节的分支差异见 MIG-04，第 12 节对应 PLG。ID 和 OBS 补充身份及对外状态。稳定编号用于指向规则，预期结果还须与[逐事件场景](scenarios.md)同时满足。另见[多副本换主的版本差异](decisions.md)。
+**对照范围。** runner 2.12 的 `docs/specs/modelserving-api-reference.zh-CN.md`，快照 `d62364daa5319748989dad5dc474b9ea237b4efa`。第 1 节对应 API，第 2–4 节对应 REV 和 ROL，第 5–7 节对应 CO、REC、EVI，第 8–10 节对应 SCH，第 11 节的分支差异见 MODE-04，第 12 节对应 PLG。ID 和 OBS 补充身份及对外状态。稳定编号用于指向规则，预期结果还须与[逐事件场景](scenarios.md)同时满足。另见[多副本换主的版本差异](decisions.md)。
 
 ## API · 对象、规模与模板
 
@@ -18,8 +18,8 @@
 | API-04 沿用 | `R.entryTemplate`、`R.workerReplicas`、`R.workerTemplate` | 每实例恰一 entry。worker 数 W 必填，非负 int32，W>0 必须有 workerTemplate，W=0 时可保留。两种模板均用 `metadata.labels`、`metadata.annotations` 和 PodSpec。每个已给模板都要通过[原生模板校验](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/pod_template_validation.go)与镜像校验，包括零副本和未使用的 workerTemplate。校验在副本上默认化，不回填提交对象 |
 | API-05 修订 | 显式零规模 | 某 Role 为零只清该池。SG 数为零或全部 Role 为零时清空实物，不建空 PG、空组或额外副本。无服务的空范围不能晋升稳定版。恢复正数后按保留的稳定版与当前模板重新配比 |
 | API-06 沿用与新增 | 创建、更新与准入失败 | 更新须读取有效旧对象。任一字段违规，整次请求拒绝并指出字段，不部分应用同次改量或镜像更新。准入通过后仍可能因插件、Pod 准入、资源或调度受阻。绕过校验的存量非法值按范围报告并停止相关危险操作，不擅自截断。新增受管字段保护见 ID-03 |
-| API-07 新增 | `spec.replicaIdentity` | 可选枚举 Index、Hash。旧对象缺省与新建省略均为 Index，Hash 仅创建时显式指定，作用于两层。空串、未知值拒绝。模式不参与模板比较。适配器约束见 MIG-03 |
-| API-08 新增 | 更新、子资源和无效输入 | 按[规范值矩阵](migration.md)在资源根校验 spec 存在及身份不可变，覆盖字段添加、清空、父控制器 PUT 和整段 spec 移除。Index 与缺省间等价。Hash 被旧客户端丢字段必须拒绝。调量、缩零、重启和合法滚动粒度变更不改变模式。已存非法值停止写入并告警 |
+| API-07 新增 | `spec.replicaIdentity` | 可选枚举 Index、Hash。旧对象缺省与新建省略均为 Index，Hash 仅创建时显式指定，作用于两层。空串、未知值拒绝。模式不参与模板比较。适配器约束见 MODE-03 |
+| API-08 新增 | 更新、子资源和无效输入 | 按[规范值矩阵](identity.md)在资源根校验 spec 存在及身份不可变，覆盖字段添加、清空、父控制器 PUT 和整段 spec 移除。Index 与缺省间等价。Hash 被旧客户端丢字段必须拒绝。调量、缩零、重启和合法滚动粒度变更不改变模式。已存非法值停止写入并告警 |
 
 ## IDX · Index 的独立兼容契约
 
@@ -127,15 +127,15 @@
 | OBS-05 修订 | `/scale`、`status.labelSelector` | 写 `spec.replicas`，读 `status.replicas`。Hash selector 用 MS 名、entry 和同前缀 scale-owner=MS UID。每组最多一个非退出代表。保留现任，否则按首个非空 Role、Ready、实例 ID 和 UID 选择。先撤旧再加新，无 entry 可无样本。内置 autoscaler 仍采所有符合用户选择器的 entry |
 | OBS-06 新增 | 事件与重试 | 同一 MS UID 统一归并事实，按根级决定授权并反馈状态。阻塞给出作用域、目标、实数及首个原因。无变化不重复写状态。事件不能充当删除、晋升或恢复授权。涉及历史、读失败和身份冲突的操作等待核清，独立安全范围可继续 |
 
-## MIG · 兼容与替代边界
+## MODE · 模式选择与独立调谐
 
 | 编号 | 时点 | 用户可核查的承诺 |
 | --- | --- | --- |
-| MIG-01 修订 | 升级 | 先限制创建 Hash，完成 CRD、校验、写保护、RBAC 和所有可当选写者的升级。核对 Index 稳态零额外删建及在途行为对等后再放行显式创建。旧对象永远不因正常发版切换 |
-| MIG-02 修订 | 分派 | 启动扫描、子对象事件、定时到期和回执统一送 Q0。按 UID 单飞，重读后一次只调用一条路径。两路驱逐预约均须[复查 UID，禁止重置异主跟踪对象](lifecycle.md)，冲突时拒绝并重试。两路不共用业务缓存、授权、历史回收、执行器或状态写入。分支报错、超时和冲突都不能改投另一分支 |
-| MIG-03 修订 | 适配与降级 | LWS 生成对象固定 Index。Hash 配 LWS owner 或序号插件拒绝。父级必须规范化缺省，不得替换模式。更新和清理复查原 owner、UID 和模式，删除带 UID 前提。纯 Index 二进制降级前必须阻止创建、清退全部 Hash 对象及在途工作，包括零规模对象 |
-| MIG-04 范围 | 旧 runner 契约对照 | 仅对 Hash，两层按序号保护、稀疏补洞、临时 surge 转正和正式序号进度由 ROL、CO、MIG 替代。零规模预算按 ROL-04，gang 与拓扑按 SCH-02/04。其他分支的 servingGroupAntiAffinity、roleAffinity、roleAntiAffinity、pod-discovery、ranktable 及其模板保护不属于本主线新增接口。原生 Pod affinity 仍按 Pod 模板处理 |
-| MIG-05 新增 | 分批迁移与退回 | 另建不同名字的 Hash MS，独立调量和路由。外部按可预热、可排空的整组切流。没有联合额度、自动转属或隐式回退。已退旧组需先恢复旧容量才能安全退回对应流量 |
-| MIG-06 新增 | 弃用 Index | 不按日期自动改默认值，不将缺省重解释为 Hash。先评估新建限制，再查所有依赖和存量、客户端及回退窗口，满足[退出条件](verification.md)并经另行 API 评审才移除 |
+| MODE-01 修订 | 升级 | 先限制创建 Hash，完成 CRD、校验、写保护、RBAC 和所有可当选写者的升级。核对 Index 稳态零额外删建及在途行为对等后再放行显式创建。正常发版不改变任何对象的模式 |
+| MODE-02 修订 | 分派 | 启动扫描、子对象事件、定时到期和回执统一送 Q0。按 UID 单飞，依[无状态分派表](state-machine.md)每轮最多调用一条路径。两路驱逐预约均须[复查 UID，禁止重置异主跟踪对象](lifecycle.md)，冲突时拒绝并重试。两路不共用业务缓存、授权、历史回收、执行器或状态写入。分支报错、超时和冲突都不能改投另一分支 |
+| MODE-03 修订 | 父级与插件 | LWS 生成对象固定 Index。Hash 配 LWS owner 或序号插件拒绝。父级必须规范化缺省，不得替换模式。更新和清理复查原 owner、UID 和模式，删除带 UID 前提。父对象不得重建子 MS 来绕过模式校验 |
+| MODE-04 范围 | 旧 runner 契约对照 | 仅对 Hash，两层按序号保护、稀疏补洞、临时 surge 转正和正式序号进度由 ROL、CO、MODE 替代。零规模预算按 ROL-04，gang 与拓扑按 SCH-02/04。其他分支的 servingGroupAntiAffinity、roleAffinity、roleAntiAffinity、pod-discovery、ranktable 及其模板保护不属于本主线新增接口。原生 Pod affinity 仍按 Pod 模板处理 |
+| MODE-05 新增 | 创建边界 | 仅 API Server 新建 MS 时可显式选择 Hash。判据与首个 Add、generation、是否有 Pod、历史数量和启动时刻无关。Index 新增 SG、Role 实例或缩零后再扩仍按序号运行。Hash 从零首次扩容若从未晋升稳定版，全用当前目标 |
+| MODE-06 新增 | 持续调谐 | 只限制 Hash CREATE 时，已有 Hash 的更新、恢复、扩缩及子资源创建继续执行。换主后直接按当前 MS 分派。不新增绑定记录，不从别的 MS 借历史或认领成员。有 Hash 对象或未决工作时不可回退到纯 Index 写者 |
 
 验收同时记录请求是否通过、各作用域的版本数、Pod 与辅助物 UID、Ready、状态和事件。单看最终镜像不能证明过程中没有额外重建，也不能证明宽限、排序和预算正确。
