@@ -50,6 +50,11 @@ Progressing ── 开始版本替换 ────────────►│
 
 **终点检查。** 全量要求各层数量、必要布局、Ready、状态引用和收尾一致。若本轮可用一次 MS 状态条件写完成全量晋升，晋升与 Available 一起生效，冲突则两者均不算成功。独立 Role 引用需要先行完成时用 `meta`。分区要求保留稳定版的池恰好达到 D，其他池也已完成，不能残留 X 或本轮需要继续处理的操作。零规模要求应该清空的对象与相关预约已清空，全局没有可服务目标，不晋升历史。单个 Role 为零不等于整个 MS 缩零。能确认阻塞但不可判明版本工作的场景归 pending 并报告原因。
 
+**在服收敛与版本晋升分别计算。** 先排除非法组合、未决写和必要收尾。根按 Zero、Partition、Full 的顺序检查。Full 代表正规模必要容量已按目标完整 Ready。另算 `canPromote`，要求所有应验证的模板均有成功应用的证据。零规模 Role 的模板与已验证历史不同且未实际运行时，单独记录该差异，不计作正在换版，不触发空建、额外滚动或重复重排。
+
+- 全部休眠时走清空终点。分区与休眠并存时保留 PartitionReached，消息附加未验证 Role。仅余休眠差异时，根 Full、公开 Available，`canPromote=false`，保留原 currentRevision（首次创建无已验证历史时保留空值）和新的 updateRevision，不晋升该 Role。唤醒后按最新配额实际运行再复核。
+- 同时看到两个不同的版本名不能推出休眠。先核实每个 Role 的数量、模板和未决状态。模板恢复等价时清除该提示，不制造补偿动作。
+
 ### 2.1 对外状态的完整 DFA
 
 初始 `Unreported` 表示从未发布过唯一主条件，属于控制器的初始观察，不写入 CR。接管时取已发布的唯一主条件，缺失或旧对象有多个主条件为 True 则从 Unreported 重新计算。列是已经互斥归约的输入，单元格给出 `δ(当前状态, 输入)`。本次目标完成的接受态为 Available。skip 只保留值，不表示新一代已经完成。
@@ -72,6 +77,7 @@ Progressing ── 开始版本替换 ────────────►│
 | 初建、扩缩、修复或收尾 | Progressing / GroupProgressing | False，说明当前在处理的原因 | 不变 |
 | 换版、回滚、版本配比受阻 | UpdateInProgress / GroupsUpdating | False，说明当前在处理的原因 | 不变。独立完成的 Role 可先晋升 |
 | 全量终点 | Available / AllGroupsReady | False，UpdateInProgress 的 reason 为 RolloutComplete | 全部生效层满足时推进稳定引用 |
+| 在服全量达标，仅余休眠差异 | Available / AllGroupsReady | False，UpdateInProgress 的建议 reason 为 DormantRevisionPending | 消息点明未验证 Role 和版本，保留稳定引用 |
 | 分区停点，含 P=N 且目标独立 | Available / PartitionReached | False，UpdateInProgress 的 reason 为 PartitionReached | 保留独立稳定引用和目标 |
 | 清空终点 | Available / ScaledToZero | False，UpdateInProgress 的 reason 为 ScaledToZero | 保留最后成功引用 |
 
@@ -79,6 +85,21 @@ Progressing ── 开始版本替换 ────────────►│
 - [协调条件](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/role_rolling_update_coordinator.go#L266-L301)独立投影。协调未启用且原来没有此条件时不补写。因为依赖或偏差没有合法下一步时置 True 并给出首个稳定的阻塞 reason。可前进置 False/ProgressAvailable，达到分区或全量终点后置 False/RolloutComplete。沿用[协调准入对 reason 的判断](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/role_coordination_validator.go#L271-L329)，不能把因缺空间等待简单报告成协调完成。消息最多 512 个字符，给出首个受阻组、Role、版本及实际值和上限。
 - 阻塞、故障、不可调度和回滚不新增主条件。单个 Pod 不可调度时按实际影响更新 `unschedulableReplicas`，不把不能服务的同一组计入 `availableReplicas`。有关计数和混版见[状态投影](identity.md)。
 - [ModelBooster 当前读取 Available](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-booster-controller/controller/model_booster_controller.go#L233-L252)。实现前应按[决策记录](decisions.md)明确零副本含义，并验证只读一个条件的下游。
+
+### 3.1 从被拒的候选解释等待
+
+只对**实际有需求**且被拒的动作保留原因。先按根类别和合法候选的决胜顺序，再按 g、Role、目的历史、动作和原因排序。当前可以推进的协调方向优先于旁路阻塞。消息只用稳定字段，不嵌入本轮时间、轮次或不断增长的等待秒数。独立协调条件与主条件分别归约。
+
+| 观察 | 输出与解锁事件 |
+| --- | --- |
+| 读失败或无法信任快照 | skip，不发布新代状态。重读或缓存同步后重算 |
+| 已完整观察到非法规格 | 投影当前实数与已处理代次，有确切版本工作时 update，其余 pending。真条件的 reason 建议用 InvalidHashSpec，指出字段、有效值与影响范围。等待合法配置或独立进展 |
+| 原地操作到期但不可继续 | 保持 update，消息含原范围、承诺版、阻塞成员和可解锁条件。发去重事件 InPlaceRecoveryBlocked，等待实际进展 |
+| 有真实启动或退出需求，但所有协调路径被阻 | 仅启用协调时将阻塞条件置 True。说明所需历史、剩余依赖、计算上限或 GangDependencyBlocked，等待依赖、配置或 PG 变化 |
+| 正向有缺口，反向无缺口，或相反 | 空方向不产生阻塞。存在可执行协调动作时 False/ProgressAvailable。仅缺空间或健康时给出真实等待原因，不能误报协调完成 |
+| 协调确已完成或清空 | 清除旧阻塞与旧消息。协调终点使用 False/RolloutComplete，不藉此晋升休眠或分区中的整体版本 |
+
+例如 P=50%、F 只有一份、向上取整保留一份 A 时，F-B 没有启动需求。不能因 D-B 未 Ready 报 F 等启动。若 D 有其他真实需求，单独评估 D。未启用协调的 MS 通过主条件消息和事件解释等待。
 
 ## 4. 具体怎么走
 

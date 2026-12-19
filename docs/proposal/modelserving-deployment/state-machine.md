@@ -42,8 +42,8 @@ Q0 只用第 2.1 节的分派表。选中 Hash 后，控制器使用根、单元
 按以下顺序归约。匹配上一项后不再判定下一项。
 
 1. **结束。** 失租，或权威读取确认原 UID 已不存在、已被同名新 UID 替代或已进入删除期。Stop 只取消本任期原 UID 的未发工作，两个分支均不调用。
-2. **无法确认。** 缓存未同步、读取失败、缺少整个 spec、父级约束冲突，或同一 UID 的可信事实矛盾。Hold 不写业务资源，记诊断、保留事实并重读。读取失败不等于删除。
-3. **可处理。** 缺省和显式 Index 只调用 `index.Reconcile`，Hash 只调用 `hash.Reconcile`。未知值和空串走 Hold。子资源布局、版本等局部异常由所选分支隔离。收到新事实导致写前核验失败时，放弃未发出的步骤，交回 Q0。
+2. **无法确认。** 缓存未同步、读取失败、缺少整个 spec、父级归属冲突，或同一 UID 的可信事实矛盾。Hold 不写业务资源，记诊断、保留事实并重读。读取失败不等于删除。
+3. **可处理。** 缺省和显式 Index 只调用 `index.Reconcile`，Hash 只调用 `hash.Reconcile`。未知值和空串走 Hold。子资源布局、版本等局部异常由所选分支隔离。Hash 可解析但违反动态约束时仍须观察，具体写权限由[校验矩阵](identity.md)裁定。收到新事实导致写前核验失败时，放弃未发出的步骤，交回 Q0。
 
 例如升级后第一次 LIST 看到没有模式字段的 MS，即使它刚提交新模板也只选 Index。同一次 LIST 看到已持久化的 Hash 对象，即使没有任何 Pod 也只选 Hash。两者都不依赖收到创建事件。另一条路径不接管失败请求。若准入被绕过且无冲突证据，单凭当前 spec 无法还原历史模式。
 
@@ -71,19 +71,26 @@ Q0 只用第 2.1 节的分派表。选中 Hash 后，控制器使用根、单元
 | --- | --- | --- | --- |
 | 1 | end | M.uid 已变、M 删除或失租 | 停发，撤销本进程未发送工作，释放队列。MS 删除走 Kubernetes GC，新 owner 单独建机。读失败不算删除 |
 | 2 | fence | 缓存未同步、全局身份或操作状态不可信 | 零业务写，等待同步或报告原因并重查。有局部冲突只锁关联范围 |
-| 3 | meta | 必须先完成的代表调整或历史写入可执行 | 只调整代表、修正历史引用、提交独立完成的 Role 基线或持久化目标。需先收尾旧操作时 meta 不成立 |
+| 3 | meta | 可执行的必要元数据或前置配置差额 | 调整代表、提交必要前置配置、修正历史引用、提交独立完成的 Role 基线、持久化目标，或按提案建立、替换、作废达标配额。需先收尾旧操作时 meta 不成立 |
 | 4 | resume | 有合法 Pod 标记可续删、已核实的 tail 需清理、可证的在途操作可推进或本进程未知请求到期复核 | 只续办原范围、兑现有效 G 或清已确认结果。单纯等待不占本类。连续续办必须遵守下述让出规则。未发出的计划重新按当前事实判断 |
 | 5 | size | 有可执行的显式调量、净增、缩零或新组初建 | 父级先定保留集合，先补缺再减净多余，禁止同轮启动新的主动替换 |
 | 6 | repair | 有仍需修复的已证实损坏、缺 rank、故障宽限到期或辅助物。按[生命周期规则](lifecycle.md)跳过本轮确实选退单元的局部补员 | 只做合法故障范围的恢复。故障在分类之前就扣健康，不能被上面的 size 掩盖 |
 | 7 | roll | 有合法的换版、主动回滚或滚动多余量收尾 | 用数量章顺序选原地改、先建或先退中的唯一动作，整批同类。未满足的扩容量所依赖的健康容量不得主动删除 |
-| 8 | empty | 显式清空且无在途或残留 | 维持基线，报告 ScaledToZero |
-| 9 | split | 精确配比已达且仍有独立稳定版份额，必要容量 Ready，无过渡版和相关未结操作 | 维持稳定版和当前目标版，报告 PartitionReached |
-| 10 | full | 全量完成 | 以条件写推进稳定引用，投影完成状态。若提交失败按实际证据重观测，不能提前报告晋升 |
+| 8 | empty | 校验通过，显式清空且无在途或残留 | 维持基线，报告 ScaledToZero |
+| 9 | split | 校验通过，精确配比已达且仍有独立稳定版份额，必要容量 Ready，无过渡版和相关未结操作 | 维持稳定版和当前目标版，报告 PartitionReached |
+| 10 | full | 在服目标全部完成且非分区，校验通过 | 按[终点投影](states.md)发布。仅满足整版晋升条件时才同步推进稳定引用，休眠差异单独说明。写冲突重观测 |
 | 11 | wait | 其余所有输入 | 选择首个阻塞原因，报告范围和唤醒条件，没有超时依据不循环重排 |
 
 **防止大组长期挡住扩容。** 先处理会改变候选授权或预算的必要续办。若剩下的都是独立范围的续办，同时有安全可执行的 size，则上一次已派发 Resume 时，本轮把 resume 谓词置假，让给 size。下一轮仍按表从头判断。最近派发类别只保存在内存。换主先核对可见的未完工作，首轮不因上一任的类别让出。该分类位属于归约输入。新的破坏性换版不能靠此规则插队。
 
-根 worker 先对所有旧请求做**只读归并**，再归约以上符号。用已扣损失的同一快照，预演 size 和 roll 各自首批会选中的退出对象。只排除当前可执行的 size 首批，若 size 不可执行则只排除 roll 首批，不能排除所有超额候选。排除只影响未发起的局部补员，不释放任何预算。更高优先级动作胜出或快照失效时丢弃预演，下轮重算。
+#### 父级预演先于子级候选
+
+1. 根 worker 只读归并旧请求，先扣 Q、I、T、预约和故障，计算每池的[真实缺额与盈余](rollout.md)。冻结已承诺范围，去掉无法通过身份、依赖、种子、物理和可用预算的候选。续办仅在有可执行步骤时参加选举。
+2. 只看父层，在同一份预算副本上按正常次序模拟第一批。父层有合法调量时取其确定前缀，否则取父层换版前缀。**即使活跃数等于 N 也要试算直接退出。** 优先先建的场景不预支未来的退额。预演所用批次上限、决胜顺序与真实执行相同。
+3. 取该前缀中已能直接提交的退出集合 `Eparent`。只屏蔽这些 g 的新建、扩缩、补缺、故障扩大和换版，保留旧承诺核销。对保留组继续求子候选。逐层应用相同规则，不能以整池有更新、未来可能销毁、仅有理论盈余为由挡住兄弟。最后按根表选择类别，同类父级预演前缀优先，余量才给子级。
+4. 预演没有写权限，也不能释放预算或计入 G。若其他类别胜出、核验冲突或前缀被截断，未执行部分作废，下一轮从实物重算。不得把被屏蔽的子动作临时塞回本轮。已选退的父组如果必须先依赖子动作才能获得退额，就不满足第 2 步的直接退出条件。
+
+以 N=1 的旧组 A 为例，模板发 B 并要求多一个实例。新布局下 A 缺员，R=0，E=1。S=0、U=1 时 L=0，可直接退 A 并留 G(B)，子级没有新 A。S=1、U=0 时 L=1，不能退 A，保留组先补 A。下一轮可借 S 起 B，无需等待新增 A Ready。
 
 初建仍有本进程创建预期时由 resume 续办。已有 r 缺 rank 且无对应在途，进入 repair。只有已确认的 loss 可以按恢复策略扩大范围。无损失证据的 build 只允许按历史补 rank。整份 r 或 g 消失又无保留依据时，按实际净缺口进入 size。保留组的局部补员不得重复计为新份。只剩孤立 PG 或 Service 的恢复案例中，tail 的清理走 resume，对应的补量在清理核销前不满足 size。独立范围仍可推进。所有工作态只允许从 Observe 进入时触发动作，Wait 自环不重复写。每轮末尾统一投影 status，允许与同一类工作同轮写。不能预测未观察到的 API 结果。若有已承诺的操作等待外部事件，可继续同一 M 无冲突的其他工作。持续的显式调量可能推迟发布，输出等待原因和队龄，不能为了公平绕开预算。
 
@@ -126,6 +133,26 @@ Q0 只用第 2.1 节的分派表。选中 Hash 后，控制器使用根、单元
 
 同一父组下的 Role 标记只归到对应 r，不得在 g 上拼成整组退出。先投影子实例，再按必要角色的可用性计算父级。Marked 在标记 UID 全部消失后重新按其余实物判定，不把计划内删除转为 loss。Guard 只有在完成实时重建且证据无冲突后才接收正常符号。已经进入 Drain 或 Cleanup 的实例遇到矛盾进入 SealGuard，保留退出承诺和未核销占用。此后即使连续输入 up 也没有到 Ready 的路径。Gone 永不复活，迟到事件仅唤醒父键。若实时读证实 Cleanup 或 Gone 之后出现此前未纳入的 Pod，先按 UID 去重计入物理占用，收尾时保守隔离，等原清理请求核销。由父键为核实的存活实体新建 Scan 投影，沿用实物的 g、r 和真实 UID，不继承旧删除授权和旧预算。原机不接受 up 复活。真实新实例必建新机。等不到恢复的持久错误不能形成空转。
 
+#### Patch 状态怎样向根机报告
+
+`change` 先于 `loss`，因此 Patch 自己也要检查故障与期限。对[原操作范围](lifecycle.md)按下表首个命中归约，一次只产生一项结果。读到矛盾先走 Unit 的 err。首次请求结果未知走写请求机并预扣，不能假设已提交。下表中的候选均要再过根授权。
+
+| Patch 输入 | 本轮判据 | 输出 | 核销或唤醒 |
+| --- | --- | --- | --- |
+| inspect | 有未核清的请求或局部退出正在进行 | Check | 到复核点先查原 UID，尚未到点只等事件。已标子成员走原范围 Resume |
+| clear | 最新合法目标明确清空此范围且能独立授权 | Scale | 核准退出首标才转 Drain，允许清零，不借超时扩大范围 |
+| reduce | 组内 Role 的合法数量下降，存在可独立选退的子实例 | Scale | 仅该子实例获新授权，不能借机退整组。父 I 只在承诺证据仍存时保留 |
+| finish | 全部应有成员布局、实际生效、健康和 Ready 均核实，无异常 | Finish | Resume 分批结清原标记，最后一项读回后重观测。没有后继操作时按实物重投影 |
+| fault | 新的实际损失、策略允许的故障或原补丁成员确实超时，有可执行的恢复步骤 | Recover | Resume 只恢复原策略允许的受损范围。RoleRecreate 不连带成功的兄弟 |
+| supersede | 原期限已到、允许超时恢复、局部恢复已结算、旧目的版有盈余，满足下述独立退出条件 | Roll | 只提交本单元的换版候选。未获准仍为 I |
+| supply | 存在仍需补的缺员、保留组内按最新数量不足的实例或可安全续做的原补丁 | Resume | 按承诺版补缺，补丁只给可验证的原 UID，逐步核销 |
+| overdue | 期限已到，其余条件不满足 | Block | 报告期限、缺失前提与实际阻塞成员。等待健康、真实故障、目标、策略或预算变化 |
+| pending | 其余情况 | Wait | 等成员、回执或最早有效期限。无写，不抢占根的 resume |
+
+这里的 Check、Finish、Recover、Block 是归约结果，均不新增根状态。`Wait` 和 `Block` 只占本范围。`finish` 可以在到期后生效。普通 Pending 替代成员缺少原补丁，不能据旧期限命中 fault。父锁内部的 reduce 与 supply 只能由原操作提出，不能同时让独立子计划再次处理同一份。核清子 T 后按最新所需成员重验。更新期间另见外部真实丢失时，按已有恢复策略处理并重新检查完整性。
+
+**超时后切换版本的建议守卫（028 待评审）。** 在途 I 一般不能退出。若局部恢复已结束，替代 B 仍 Pending，已经发布 C 或回退，先证明 B 在最新配比中多余、在途写已结清、恢复策略允许且没有待办的原成员修复。用私有模拟副本暂将这一份 `I[B]` 移入 `W[B]`，只对它试算普通换版退出。重新核对依赖、驱逐预约、U/S、启动许可和 UID/RV。不得把增加的坏版退出额授给别人。需要先建时仍走普通先建路径。若保留数将低于 N，先核准下一份 G。新的退出首标成功才由 I 转 T，标记回执不明锁住复核，不清成功同伴的标记来假造完成。B 仍需、None 或宽限 −1 时无此超时出口。此规则不改变显式清空和实际外部删除的处理。
+
 ### 2.4 单次写请求 DFA
 
 本进程内每个请求用 `(M.uid,本轮编号,step,objectUID或确定名)` 区分，`q0=New`，`F={Applied,Rejected}`，分别是效果证实与证实未发生。一次重试属于同一个逻辑意图。首标明确失败允许放弃候选，已标记 UID 的 DELETE 失败仍需核实续办。
@@ -142,7 +169,7 @@ Q0 只用第 2.1 节的分派表。选中 Hash 后，控制器使用根、单元
 
 身份矛盾先归 `clash`，其次是可证明结果的 `yes/no`，再依次判断有权首次 `submit`、已接受 `ack`、首次超时或刚恢复的未决证据 `unclear`、到期复核后确认仍有权限对同一意图幂等重试 `retry`，其余 `pending`。只有 New+submit 和 Doubt+retry 可以发这一步请求。Accepted 继续观察，Doubt 锁住对应占用并到期复核，Check 强制重新取证。请求机是进程内的。换主后只对可见证据所要求的动作创建新请求机，不从缺口重放旧进程的请求。`unclear` 只在新证据到达时产生一次，持续未决而未到期为 pending，复核到期、身份和授权有效且可幂等时为 retry。示例为本进程复核 CREATE 超时 的 `New → Doubt → Sent → Accepted → Applied`，依次输入 unclear、retry、ack、yes。冲突证据未排除时保持 Check。
 
-`yes` 对标记和版本引用更新要读回目标 UID 上对应的字段，CREATE 要核完整身份，DELETE 要确认原 UID 不再存在，原地 patch 要核该成员修改已生效。DELETE 202 进 Accepted。`no` 需要明确无副作用且没有更早未决写。409 先核对赢家，不能把已成功的重试冲突当作整个 op 失败。Rejected 只终结这次请求，已提交范围的子步骤仍要重新排队。无法确认的超时不会进入 Rejected。
+`yes` 对标记和版本引用更新要读回目标 UID 上对应的字段，CREATE 要核完整身份，DELETE 要确认原 UID 不再存在，原地 PATCH 以读回该 UID 上的目的镜像 spec 和受保护的操作记录为写入生效。实际容器切换和 Ready 由单元机另验，不能把 Pending 当成写请求一直未核清。DELETE 202 进 Accepted。`no` 需要明确无副作用且没有更早未决写。409 先核对赢家，不能把已成功的重试冲突当作整个 op 失败。Rejected 只终结这次请求，已提交范围的子步骤仍要重新排队。无法确认的超时不会进入 Rejected。
 
 ## 3. 一轮执行和组合轨迹
 
@@ -154,18 +181,27 @@ onFact(evt):
     addOnce(Q0, ownerKey)
 
 hash.Reconcile(ms, facts):
-    view = joinByOwnerAndIdentity(ms, facts, informerSnapshot, verifiedReceipts)
-    units = foldBottomUp(view)
-    balances = projectAllPools(units, reservations, evictions)
-    candidates = filterParentsThenChildren(view, balances)
-    symbol = firstEnabledClass(view, candidates)
-    plan = orderedPrefix(symbol, candidates, simulateAfterEachGrant)
-    if freshAndAuthorized(plan):
-        executeOneClass(plan)
-    if stillOwnedAndCurrent(ms):
-        publishObservedStatusOnly(view)
-    return nextWakeup(ms.uid)       # Q0 统一检查 dirty 和到期项
+    view, due = observeAndJoin(ms, facts, indexedObjects, receipts)
+    if globalFence(view): return holdAndRecheckWithoutPublishing()
+    invalid = validateByScope(view)
+    units = foldByOriginalScope(view, due)          # 先识别承诺，再归并版本
+    pools = projectAllPools(units, reservations, evictions)
+    parents = previewParentPrefix(view, pools, invalid)
+    actions, blockers = collect(view, pools, invalid, parents)
+    symbol = reduceRoot(view, executable(actions), lastClass)
+    plan = simulatePrefix(symbol, actions, parents, copy(pools))
+    if plan:
+        prefix = recheckOrDiscard(plan, currentUID, lease, inputs)
+        registerExpectations(prefix)
+        joinReceipts(executeOneClass(prefix))       # 未发撤回，未知留账
+    if currentAndComplete(view) and noChangedInputs(view):
+        publishObservedOnly(view, invalid, blockers, symbol)
+    else:
+        markForFreshObservation(ms.uid)
+    return earliestWakeup(ms.uid, dirty, due, receipts, blockers)
 ```
+
+**回执与状态分离。** `registerExpectations` 只登记核准前缀。截断、超时或部分失败逐请求走第 2.4 节的写请求机。若业务写可能改变计数、引用或终点且尚未重观测，禁止用旧快照发布完成。状态冲突只触发新观察，不能重放原业务批次。根本轮不发业务写时也可报告已证实的受阻原因。针对同一 UID，所有工作态都经 next 返回 Observe。
 
 | 竞争输入 | 归约和唯一行为 |
 | --- | --- |
@@ -184,3 +220,24 @@ hash.Reconcile(ms, facts):
 | 旧对象被同名新 UID 替换后收到旧 Delete | 原机 Gone 或 Guard，新对象独立核验。旧授权永远不能套用新 UID |
 
 同一份输入包含实物、可信标记、进程内预约、已见证的丢失、有限时钟比较结果、分配器返回值和当轮策略。归约、候选全序、预算模拟和副作用批次均固定。环境选择哪个请求先完成、某次 watch 是否丢失，是下一轮输入变化。它们不能表现成同一状态、同一输入下的两条无条件出边。
+
+### 3.1 逐轮对照单元、根和主条件
+
+每行取一次观察。列中的单元输入来自该行关注的一个 g 或 r，根动作和公开状态来自整个 MS。表内从 Scan、Observe 开始查表，主条件仅列可信快照，未列的其他范围假定无阻塞动作。Patch 列只在 change 时使用，表示第 2.3 节的细分输入。执行结果必须等下一轮核实。
+
+| 观察切片 | 单元输入 | Patch | 根输入 | 公开输入 | 应得单元 | 应得根 | 应得主条件 | 本轮解释 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| R-01 · 换主后只标了 entry | partial | — | resume | pending | Marked | Resume | Progressing | 同版缩量中只续删原 entry，worker 未获授权 |
+| R-02 · 非法预算下同版缺一份 | up | — | size | pending | Ready | Scale | Progressing | 已有组健康，确认同版整份丢失且可补到 N，仍报 InvalidHashSpec |
+| R-03 · 补丁已写入，镜像等待 | change | pending | wait | update | Patch | Wait | UpdateInProgress | 整组占 B 一份，等容器或期限 |
+| R-03 · 另一组仍可扩容 | change | pending | size | update | Patch | Scale | UpdateInProgress | 原组仍等待，独立缺口可以发出 |
+| R-03 · 原成员到期可恢复 | change | fault | resume | update | Patch | Resume | UpdateInProgress | 只按 RoleRecreate 恢复受损实例 |
+| R-03 · 替代 B 未就绪 | change | overdue | wait | update | Patch | Wait | UpdateInProgress | 仍需 B，不能沿用原期限反复删替代 UID |
+| R-03 · 已发 C 且 B 可退出 | change | supersede | roll | update | Patch | Roll | UpdateInProgress | 通过独立预算与依赖检查，首标成功才承诺退出 |
+| R-04 · 缺少调用方所需历史的依赖 | down | — | wait | update | Unready | Wait | UpdateInProgress | 只有 D-B，拒绝不兼容的 F-A，不能先退 F-B 挖空 |
+| R-06 · 已证分区纯缩量 | down | — | size | update | Unready | Scale | UpdateInProgress | abb 中只退一份盈余 b，不增加健康损失 |
+| R-06 · 相同实物但缺少证据 | down | — | wait | update | Unready | Wait | UpdateInProgress | 保留滚动收尾约束，普通退额为零 |
+| R-07 · 父可退且本轮已选中 | build | — | roll | update | Build | Roll | UpdateInProgress | S=0、U=1，直接选退旧组，子级不发新 A |
+| R-07 · 父仍需保留 | build | — | size | update | Build | Scale | UpdateInProgress | S=1、U=0，先扩旧组，后续可并行等新旧版就绪 |
+| R-11 · 第一组尚在冷启动 | down | — | wait | pending | Unready | Wait | Progressing | 同一冷池种子已满，第二组连前置资源都不能写 |
+| R-12 · 仅休眠模板变化 | up | — | full | ready | Ready | Full | Available | 在服实例均完成，但整版稳定引用保持不变 |

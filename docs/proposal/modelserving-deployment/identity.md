@@ -79,8 +79,23 @@ has(self.spec) &&
 
 **调量校验。** [现有 webhook 注册](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/charts/kthena/charts/workload/templates/kthena-controller-manager/component/validating-webhook.yaml#L66-L74)不含 `modelservings/scale`，/scale 写成功不能证明新规格合法。Index 延续现有预算检查。Hash 按新 N 重算每层有效参数，检查生效层 P、U 和驱逐门槛。例如正 N 的生效层 P>N，或 N=3 时 U=25% 且 S=0 导致两者都为零，均须报告具体约束并停发依赖该预算的动作。N=0 和非生效层的普通滚动预算只验格式，整数 P=1 不会阻止缩零。minAvailable>N 等驱逐约束、gang 和协调仍独立校验。任何分支都不能自动放宽参数或改投另一分支。
 
+### 2.1 让校验结果约束具体动作
+
+保留父资源现有准入和 `/scale` 写入口。对存量非法组合及子资源更新执行同一组复验。把每项错误记录为字段、范围、解析值、被阻动作和解锁条件。每个候选列出所需证据，取各条件的交集。任何一项不足即拒绝该候选。**不能以损失恢复为由引入新的损失。**
+
+| 首个适用的证据范围 | 可继续的工作 | 绝对限制 |
+| --- | --- | --- |
+| 根身份、选主、写保护或全量观察不可信 | 按 Q0 或根 fence 保留事实并重查，无法可信发布时 skip | 无新业务写，不推进 observedGeneration |
+| 已确认单元身份或历史冲突 | 计入最坏占用，隔离该单元和依赖它的授权。独立池可继续 | 不给健康信用，不猜版本或删除目标 |
+| 正 N 的活动池 U/S 失效，N、模板和 D 仍确定 | 报实际数量和 InvalidHashSpec。可核销原承诺，补已知缺 rank。满足下述条件时可补同版整份净缺口 | 不开始主动退出、滚动、原地变更或借 S，不晋升该池 |
+| P 越界或目标分配不明 | 核销已提交写。有明确保留依据且无版本选择的缺 rank 可补 | 不猜比例，不新建版数未定的整份，不选退 |
+| 驱逐下限、gang 或协调约束失效 | 保留已有保护，核实承诺并报告字段。只放行能独立证明不违反相关约束的动作 | 禁止新增受影响损失和绕过启动条件。minAvailable=1、N=0 时禁止新清空 |
+
+“核销”包括查明结果与完成已授权的原 UID 删除，不含重新选退、按失效配额新兑付 G 或新增故障删除。整份补量仅限已知单一等价版本、无未知占用、实际 H 为正、可证同版缺失，加入后物理总数不超过 N，且依赖、种子、PG、身份和其他保护全部独立通过。未发步骤若须使用非法值就留待重算。例中 4→3 后 U=25% 向下取整为零且 S=0，仍有四份时不能删。外部删除两份后按实物报告二，最多补一份同版，条件继续报错。修正配置后按最新 generation 重新评估。P=U=2 从 2→1 越界，改为零且其他约束合法时允许清空。
+
 ## 3. 下游兼容
 
+- **受管写者。** 027 标准 Chart 在发布命名空间以 `kthena-controller-manager` 为服务账号。部署、webhook 身份判断和 RBAC 必须一致。定制账号须先验证三处一致，不放宽保留字段写保护。有效调度器保持不可变，默认值和显式等价值可互换。发现异常存量 PG 仍需按 owner、UID 及引用核查，不能仅凭当前调度器做删除。
 - **HPA / KEDA。** Index 保持首个 Role 的 0 号 entry 选择器。首 Role 为零或留洞导致的缺样本按基线记录。Hash 的 [正常和空清单路径](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/model_serving_controller.go#L2748-L2767)都要移除[首个 Role 的 0 号假设](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/model_serving_controller.go#L2980-L2995)。新 selector 用 MS 名、entry、`modelserving.volcano.sh/scale-owner=<MS UID>`。按 SG 优先保留现任非退出代表，否则按 spec 第一个非空 Role、Ready 优先、实例 ID 和 Pod UID 选一个非退出 entry。Hash 从初建起使用该 selector。换代表先去旧标签、确认旧 UID 不再匹配、再加新标签。崩溃重算，发现重复先去多余。无 entry 则无代表。允许短时少样本，不能保证外部缓存无延迟。
 - **内置 autoscaler。** [PodSource 过滤](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/autoscaler/util/client.go#L92-L118)继续按 MS、entry 和用户选择器采样，不套用每组单代表。固定旧 role-id 的过滤条件只适用于 Index。
 - **LWS。** [适配插件](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/plugins/lws_labels_plugin.go#L57-L130)由组号构造 hostname、group-index 和 leader 地址。识别真实 controller owner 的 GVK 与 UID，保留现有组号和 rank。[LWS 转换器](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/lws_controller.go#L335-L410)只生成 Index。Hash 与该 owner 或 lws-standard-labels 插件组合时拒绝。来源有冲突时隔离，不能仅凭插件名或字符串前缀切换。普通原生 MS 没有这项外部合同。
