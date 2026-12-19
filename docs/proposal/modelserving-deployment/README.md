@@ -15,16 +15,18 @@ creation-date: 2026-12-16
 
 ## 028 设计修订 · 从一次观察到一次授权
 
-本稿从 025 的 `e032891a2` 修订，依据 027 实现 `997189da1` 的检视与复现。以下为拟议行为。保留原[字段契约](contract.md)和[复合契约](scenarios.md)，涉及授权、持久字段和用户可见行为的差异集中在[评审决定](decisions.md)末节。获批前沿用现有契约。
+本稿从 025 的 `e032891a2` 修订，依据 027 实现 `997189da1` 的检视与复现，并纳入 **6 条显式简化约束（[简化约束与场景说明](constraints.md)）** 以避免为极端组合堆叠非确定性补丁。以下为拟议行为。保留原[字段契约](contract.md)和[复合契约](scenarios.md)，涉及授权、持久字段和用户可见行为的差异集中在[简化约束](constraints.md)与[评审决定](decisions.md)末节。获批前沿用现有契约。
 
-一次调谐先回答三个问题。**哪些事实可信，哪些操作已经提交，哪些父组在这一批可以直接退出。** 只有得到这三项结果，才能为保留组分配版本、检查依赖和发请求。
+一次调谐按三阶段单向推进：**哪些事实可信（Phase 1 自底向上投影）、每个父组的命运是退出/可淘汰还是保留（Phase 2 自顶向下命运划分）、根机本轮只选哪一类动作（Phase 3 单类授权与有界提交）。** 只有前两阶段定格后，才能为保留组生成子候选、检查依赖和发请求。
 
 | 需要判断的情形 | 设计入口 | 要看的结果 |
 | --- | --- | --- |
-| 调量使预算失效，或某个原地更新一直未就绪 | [控制循环](design.md) · [内部状态机](state-machine.md) | 失效范围、可执行的独立工作、下一次唤醒 |
-| 局部重建、换主、滚动粒度变化 | [生命周期](lifecycle.md) | 原 UID 的承诺和当前布局分别如何恢复 |
-| 反向分区、互等、纯缩量与冷启动 | [数量与依赖](rollout.md) | 这一次启动或退出所需的具体凭据 |
-| 在服已齐，部分版本尚未验证 | [状态](states.md) · [验收](verification.md) | 主条件、稳定引用、R-01 至 R-13 的可观测断言 |
+| 为什么拒绝极端特性组合，现实场景怎么运维 | [简化约束与场景说明](constraints.md) | C1–C6 边界、真实大模型推理举例与标准做法 |
+| 如何对照现有 027 代码把 3 阶段流水线落成 Go 实现 | [六 · 代码级实现](implementation.md) | 文件改造地图、核心结构定义、`reconcileHash` 调用链与分切片 PR |
+| 调量使滚动预算为 0，或某个原地更新一直未就绪 | [控制循环](design.md) · [内部状态机](state-machine.md) | 纯扩缩与滚动解耦、Patch 冻结与安全退出门、下一次唤醒 |
+| 局部重建、换主、晚到 Pod 与零 Pod 恢复 | [生命周期](lifecycle.md) | 原 UID 承诺、epoch 清理交接与单组恢复边界 |
+| 反向分区、互等、未就绪半灰度缩容与冷启动 | [数量与预算](rollout.md) | 协调分量同晋、CO-04 净扩容、保守等待与冷池准入 |
+| 在服已齐、休眠 Role 存在时的主条件与基线 | [状态](states.md) · [验收](verification.md) | 主条件、在服晋升、R-01 至 R-13 的可观测断言 |
 
 ## 摘要
 
@@ -32,7 +34,7 @@ creation-date: 2026-12-16
 
 两套 reconcile 共用一个事件入口。每轮根据当前 MS 的不可变字段选定一条路径并直接返回。已创建的 Hash 对象后续一直由 Hash 处理。本期不设计存量迁移。
 
-[详细设计](design.md) · [字段与语义契约](contract.md) · [复合行为契约](scenarios.md) · [ModelServing 状态图与转移表](states.md) · [简化评估](simplification.md) · [决策记录](decisions.md)
+[详细设计](design.md) · [简化约束与场景说明](constraints.md) · [代码级实现](implementation.md) · [字段与语义契约](contract.md) · [复合行为契约](scenarios.md) · [ModelServing 状态图与转移表](states.md) · [简化评估](simplification.md) · [决策记录](decisions.md)
 
 ## 动机和目标
 
@@ -62,7 +64,7 @@ spec:
 | surge | 已标记临时位按原流程归位、回收 | 只表示容量，合格的新实例一直保留 |
 | 后续维护 | 兼容维护，计划弃用，仍可日常发版和恢复 | 承接新的调谐能力 |
 
-字段在 ModelServing（MS）创建时确定，对该 UID 的所有 ServingGroup（SG）和 Role 同时生效。只在创建时决定，不由名称、创建时间或版本推断。`rolloutStrategy.type` 仍只选择整组或按 Role 的滚动粒度。参照 [LWS 的组身份](https://lws.sigs.k8s.io/docs/concepts/leaderworkerset/group-identity/)和[入口分派](https://github.com/kubernetes-sigs/lws/blob/v1.1.0/pkg/controllers/leaderworkerset_controller.go#L172-L216)，[选型记录](decisions.md)说明两层身份和分区的区别。
+字段在 ModelServing（MS）创建时确定，对该 UID 的所有 ServingGroup（SG）和 Role 同时生效。只在创建时决定，不由名称、创建时间或版本推断。在 Hash 模式下，`rolloutStrategy.type` 同样在创建时确定且不可变（见[简化约束 C1](constraints.md)），只选择整组或按 Role 的滚动粒度。参照 [LWS 的组身份](https://lws.sigs.k8s.io/docs/concepts/leaderworkerset/group-identity/)和[入口分派](https://github.com/kubernetes-sigs/lws/blob/v1.1.0/pkg/controllers/leaderworkerset_controller.go#L172-L216)，[选型记录](decisions.md)说明两层身份和分区的区别。
 
 ### Hash 的滚动与恢复
 
@@ -100,6 +102,7 @@ u 从第一轮就占一份 B。surge 只描述容量上限。旧实现有[恢复
 
 | 关心的问题 | 设计依据 |
 | --- | --- |
+| 6 条显式简化约束与真实大模型业务举例 | [简化约束与场景说明](constraints.md) |
 | 从回调到 API 写入有哪些职责和时序 | [控制器详细设计](design.md) |
 | 哪些字段、默认值、准入和运行行为会变 | [12 族字段契约](contract.md) |
 | 旧 runner 中的场景换成无序语义后怎么断言 | [55 个原编号场景和 10 个双模式对照用例](scenarios.md) |
@@ -111,6 +114,7 @@ u 从第一轮就占一份 B。surge 只描述容量上限。旧实现有[恢复
 | 重构具体消除了什么，哪些复杂度仍在 | [简化评估](simplification.md) |
 | 哪些方向已经选定，哪些默认行为仍需评审 | [决策与社区先例](decisions.md) |
 | 如何验收两路共存与控制器升级 | [验证和交付](verification.md) |
+| 如何结合 `997189da1` 现有函数直接指导 Go 开发 | [六 · 代码级实现与关键函数设计](implementation.md) |
 
 ## 设计要点
 

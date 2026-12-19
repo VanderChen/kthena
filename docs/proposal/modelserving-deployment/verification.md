@@ -1,6 +1,6 @@
 # 五 · 架构取舍、交付和验证
 
-[总览](README.md) · [兼容](identity.md) · [预算](rollout.md) · [生命周期](lifecycle.md) · [DFA](state-machine.md)
+[总览](README.md) · [简化约束](constraints.md) · [兼容](identity.md) · [预算](rollout.md) · [生命周期](lifecycle.md) · [DFA](state-machine.md)
 
 ## 1. 本次选择及保留案例
 
@@ -94,18 +94,18 @@ Index 保持原有行为并接收必要的安全和正确性修复，新增调�
 
 | 编号 | 固定输入与触发点 | 应观察的行为与反证 |
 | --- | --- | --- |
-| R-01 | 只标 entry 后换主，worker 存活 | Scan → Marked → Build。仅删已标原 UID。保留时补相同 r 的新 entry，已经独立选退时不补，不扩大旧标记 |
-| R-02 | `/scale` 把 U=25%、S=0 从 4 缩到 3，再外删两份 | 先报 InvalidHashSpec，实物 2 时只补一份同版，不滚动。另验 P=U=2 允许合法清零、minAvailable=1 禁新清零、读失败跳过发布 |
-| R-03 | SG 两个 Role 原地切 B，局部补出的 B 始终 Pending，再发 C | I 计 B 一份，发 C 后归 X。期限不刷新，不循环删除替代 UID。满足新守卫才转 T。另验 None、−1、等待与清零、同组兄弟扩容、跨组 U=2 并行。比较组内 D 从 1 扩到 2 和缩到零时换主前后的完成集合，移走最后的标记时不得续用旧期限 |
-| R-04 | D 先晋 B，F 的 B 未 Ready，调 P=50%。另测 PG 校验失败 | 缺 D-A 则阻止 F-A 和对应 G，不恢复 D-A 配额。F 先晋时保留最后所需 D-B。等价路径可释放，跨历史拼接半条闭包不通过。F 部分 PATCH 后换主，未切换的 entry 仍保留 D-A。三层链中间模板等价仍须保住 F-A 所需的 E-A。缺共享 PG 或本 Role Service 不晋升 |
-| R-05 | 显式要求 F 子组但 F 等 D Ready。另测 F-B 零缺口和 25% 偏差 | 证明互等才阻首写，默认门槛可启动。零缺口不报假阻塞。扩容原规则 6/8、建议上限 4/8 分开验收，记录每次启动数和 Ready 数。对照整份丢失有证据与失证、新组按首批投影 PG、纯偏差导致 2<3 的互等 |
-| R-06 | `abb` 对比纯缩量和先建后退。加入过期、缺失的达标配额及换主 | 有效证据只退一个 b，首标后不重扣。1A+3B 缩至 1A+1B 时首笔退后切主，核清 T 再退第二笔。失证不使用例外。`Aabb` 无退额。`aabb` 可建第五份，不能建第六份 |
-| R-07 | N=1，A 组缺一实例，当前想换 B | S=0、U=1 直接退，不新建 A。S=1、U=0 保留并扩 A，下轮可先建 B。首标前变代丢弃预演 |
+| R-01 | 只标 entry 后换主，worker 存活；另验退场期迟到未标记 Pod | `Scan → Marked → Build`。仅删已标原 UID；父组获判 `FATE_RETAINED` 时补相同 r 的新 entry，获判 `FATE_DISPENSABLE`（含 `U>0 && S>0`）时不补，不扩大旧标记。退场期迟到 Pod 经 epoch `SealGuard → Gone` 交接给新 epoch `Scan`，绝不复活旧机 |
+| R-02 | `/scale` 把 `U=25%、S=0` 从 4 缩到 3，另测 `P > N` 与推新模板 B | 按约束 C4：无换版时纯缩容 `4→3` 直接执行 `Scale` 且保持 `Available=True`；运行期钳位 `P_eff=min(P, N)`；推新模板 B 触发换版时仅阻断 `Roll` 并报 `InvalidRolloutStrategy / InvalidHashSpec`，不阻纯扩缩、同版修复和状态发布。另验 `minAvailable=1` 禁新清零、读失败跳过发布 |
+| R-03 | SG 两个 Role 原地切 B，局部补出的 B 始终 Pending，再发 C；另测 `None / -1` 与同组 Role 扩缩 | I 计 B 一份，处于 `Patch` 的单元冻结其内部子 Role 扩缩（C5），同 MS 其余组照常扩缩。B 仍需时原成员故障经 `Patch.fault → Repair` 处理，替代 B Pending 超期报 `InPlaceRecoveryBlocked` 不循环删除。发 C 后 B 归 X：`U=0、S=1` 时经 `hold_obsolete` 让给 `Roll(CREATE C)`；满足 Gate A（`R>=N`）或 Gate B（到期/切 Recreate + 独立预算，**含 `None / -1`**）经 `exit_obsolete` 首标转 T |
+| R-04 | 协调链路 `F → D`（及三层 `F → D → E`）灰度与 `A → B → C`；另测独立无协调 Role 与 PG 校验失败 | 按约束 C2：同一 `RoleCoordination` 连通分量共同晋升稳定基线，消除 D 先晋升导致的回滚死锁；无依赖独立 Role 仍可独立晋升 `A[r]`。三版并发及部分原地 PATCH 换主后，反向依赖闭包仅在有界历史集 `H'` 内查证，跨历史拼接半条闭包不通过，未切换的 entry 仍保留 `D-A`。缺共享 PG 或本 Role Service 不晋升 |
+| R-05 | 显式 `gangPolicy` 与 `roleCoordination` 冷启动闭环；另测 `N=(2,10), P=10%, maxSkew=10%` 固定换版与新组扩容 | 按约束 C3：CREATE 准入直接拒绝必现冷启动死锁的 `RoleCoordination + 显式 gang` 组合（运行期保留 `GangDependencyBlocked` 兜底）；守住 `CO-04`：`maxSkew` 仅限制换版替换（固定规模停在 6），**新组冷启动与净扩容 `H` 正常补齐至 `10/10`**，无需单次整份丢失特例账本。零缺口不报假阻塞 |
+| R-06 | `0 < P_eff < N, U=0, S>0` 且全未就绪的 `abb` 缩容；对照健康超量 `R > N`、`P=0`/`P=N`、`S=0` 与 `aabb` | 按约束 C6：无 `settled-quotas` MS 注解写入与 GitOps 漂移；全未就绪半灰度 `abb` 保守等待 Ready 或运维清分区/`S=0`；健康超量 `R > N`、`P=0`/`P=N` 或 `S=0` 直接缩容。`aabb` 可建第五份，不能建第六份 |
+| R-07 | `N=1`，A 组缺一实例，当前想换 B，覆盖 `(U=1,S=0)`、`(U=1,S=1)`、`(U=0,S=1)` | Phase 2 命运划分：`(U=1,S=0)` 与 `(U=1,S=1)` 下父组均获判 `FATE_DISPENSABLE`，屏蔽子级新建旧 A，直接 `Roll`（前者先退留 G，后者先建 B）；`(U=0,S=1)` 下父组 `FATE_RETAINED`，先补齐再并行等就绪。首标前变代重算 |
 | R-08 | 3 组下限 2，受损组内分别驱逐 Ready entry 与未就绪 worker | 无预约时前者拒绝，后者允许。另测同一有效预约、预约过期、同名换 UID |
-| R-09 | 同一组同名 Role 为 1A+1B，切 SG 并增至三份 | 两种顺序均投影 X，保留时新增 B，缺 rank 仍按本实例。另验调度器有效值不可改、孤立 PG 有引用不删 |
-| R-10 | 两组各三 entry，无 PG 和插件，重复相同快照后再注入事件 | 对照 027 单轮 7 读 0 写。分别统计稳态、重建、回收路径 LIST 次数与对象数。核验批量截断、限流、漏 watch、最早期限、空闲无固定轮询及无状态重复写 |
-| R-11 | P=1，A 冷池额度一，B 已有源，第一组 A 尚未 Ready | 只允许第一组，不提前建第二个 PG。另验无 PG 且 A+B 均无源时首个 Pod 前统一准入、任一冷池满、调用者延迟、同模板去重、换主、第一组 Ready 后放行 |
-| R-12 | 仅更改零规模 Role 模板，之后唤醒 | 在服全量可用，提示未验证模板，稳定版不前移。唤醒并实际达标后再晋升，分区和全零优先级独立验证。首建含休眠 Role 且无已验历史时不能伪造整版稳定引用 |
+| R-09 | Hash MS 在 UPDATE 中尝试切换 `rolloutStrategy.type`（`SG ↔ Role`）或更改有效调度器 | 按约束 C1：准入直接拒绝 Hash 模式下修改 `rolloutStrategy.type`，不再产生在线跨模式混组；有效调度器同样不可变，孤立 PG 有引用不删，同组异常历史冲突走 `Guard` 且不依赖 LIST 顺序 |
+| R-10 | 两组各三 entry，无 PG 和插件，重复相同快照后再注入事件 | 对照 027 单轮 7 读 0 写。分别统计稳态、重建、回收路径 LIST 次数与对象数。核验批量截断、限流、漏 watch、最早期限、仅实际发出写才更新 `lastClass`、空闲无固定轮询及无状态重复写 |
+| R-11 | `P=1`，A 冷池额度一，B 已有源，第一组 A 尚未 Ready | 只允许第一组，不提前建第二个 PG。另验无 PG 且 A+B 均无源时首个 Pod 前统一准入、任一冷池满、调用者延迟、同模板去重、换主、第一组 Ready 后放行 |
+| R-12 | 含 `replicas=0` 休眠 Role 的 Hash MS 首次发布或仅更改休眠 Role 模板，之后唤醒 | 按约束 C6：在服（`replicas > 0`）Role 全量收敛即报 `Available / AllGroupsReady` 并正常推进 `currentRevision`（消除整组模式 `currentRevision=""` 导致分区与回滚失效）；全零 `ScaledToZero` 不晋升；休眠 Role 唤醒（`0 → k`）直接冷启动最新目标模板 B |
 | R-13 | 标准账号与自定义账号，多个 entry 和用户过滤 | 保护写者按命名空间与账号核对。`/scale` 按 UID 每组一个代表，内置采集按用户条件筛选，分别核对样本，不互相套用 |
 
 **复查顺序。** 先以文档表格核对转移和局部算例，再在获批实现上运行同一输入的规划器及假客户端测试，最后在 Kind 复放受影响的真实场景。重点保留“新建对象数量为零”“未发出额外 UID 请求”等负向证据。用 watch 和请求轨迹证明没有短暂误建，仅看最终 Pod 列表不足以验收。

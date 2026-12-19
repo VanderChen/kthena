@@ -1,6 +1,6 @@
 # ModelServing 控制器详细设计
 
-[提案](README.md) · [状态](states.md) · [字段契约](contract.md) · [场景契约](scenarios.md) · [简化评估](simplification.md) · [决策记录](decisions.md)
+[提案](README.md) · [简化约束](constraints.md) · [代码级实现](implementation.md) · [状态](states.md) · [字段契约](contract.md) · [场景契约](scenarios.md) · [简化评估](simplification.md) · [决策记录](decisions.md)
 
 **目标基线**为 [Kthena a8e74f660](https://github.com/volcano-sh/kthena/tree/a8e74f66063ed0e679f0800dc69d3023e9d26a83)。本章给出组件边界、数据流、实现顺序和约束。后续章节定义算法、状态转移和异常路径。建议的接口用于划分责任，不宣称已有同名代码。
 
@@ -122,15 +122,15 @@ Q0 是唯一可调度的根队列。Q1…Q3 是按需分配的脏键集合和有
 
 ```text
 Observe(M, dirty, indexedFacts, receipts) -> view, readsDue
-Validate(view) -> trusted, invalidByScope
-Project(view) -> layouts, units, pools, obligations, deadlines
-PreviewParents(view, pools, obligations, invalidByScope) -> selectedExits
-Candidates(view, pools, obligations, selectedExits, invalidByScope) -> actions, blockers
-Choose(actions, lastClass) -> oneClass
+Validate(view) -> trusted, checks                   # C4: P_eff=min(P,N); U=S=0 仅阻 Roll
+Project(view) -> layouts, units, pools, obligations, deadlines   # Phase 1: 自底向上纯投影
+ClassifyFates(view, pools, obligations, checks) -> fates         # Phase 2: EXITING / DISPENSABLE / RETAINED
+Candidates(view, pools, obligations, fates, checks) -> actions, blockers
+Choose(actions, lastClass) -> oneClass                           # Phase 3: 根 DFA 单类决策
 Admit(oneClass, sortedCandidates, capacity) -> boundedPlan
 Recheck(plan, liveObjects, currentInputs) -> authorizedPrefix
-Execute(authorizedPrefix) -> receipts
-Publish(observedView, blockers, verifiedOutcomes) -> conditions, nextWakeup
+Execute(authorizedPrefix) -> receipts                            # 仅实际发出 >=1 写才更新 lastClass
+Publish(observedView, checks, blockers, verifiedOutcomes) -> conditions, nextWakeup
 ```
 
 - `Project` 和 `Choose` 为纯函数。相同快照和相同进程输入应得到相同动作、候选和原因。分配 ID 在候选选定后，生成结果作为后续重试的输入。`Admit` 每取一份就更新本轮模拟，已占用的 UID 和预算不得再取。互斥范围包括整 g 对所有子项、整 r 对全部 rank、同一 UID 或同一资源名。
@@ -147,14 +147,14 @@ Publish(observedView, blockers, verifiedOutcomes) -> conditions, nextWakeup
 | `hash_snapshot.go`、`hash_pools.go` | 按每个 r 的实物、历史和原地承诺生成布局。按 g 汇总，先扣损失，再计算 D、可退数和正反向约束 | 无写权限。禁止用首个 Pod 选组历史，或用一个 `updating` 截断整轮 |
 | `finishExits`、`recoverMembers`、`ensureExisting` | 分别上报可续步骤、故障、缺 rank 及辅助物差额。对每个有成员或应存在的 Role 单独核实专用 Service，另查共享 PG。兄弟未建齐也要查 | Resume 续原操作，Repair 补实缺。标记成功、读回、删除和确认消失是独立步骤 |
 | `runModelServingSyncPlugins`、`representative`、历史回收 | 提供所需资源、引用集合及差额。只读阶段不得执行有写入能力的插件。区分启动必需资源与可延迟清理 | 前置配置、代表调整和引用提交走 Bind，建组所需资源随已获准的创建逐步执行，失去引用的尾项走 Resume。无变更不占轮次 |
-| `advance`、`birth`、`execute` | 把调量、修复、换版和整组种子计划交给同一模拟器。先做父级预演，再收子动作 | 唯一选中类别按前缀执行。插件只接收该计划中核准的对象与身份。传输失败也要回收回执 |
-| `publish` | 拆开独立 Role 晋升、整 MS 完成和运行中状态。缺证据时保留稳定引用 | 独立晋升走 Bind。整 MS 晋升只在完整复核后与状态一起条件写。业务批次后仅发布仍可信的事实 |
+| `advance`、`birth`、`execute` | 把调量、修复、换版和整组种子计划交给同一模拟器。先按 Phase 2 划分父组命运（`EXITING / DISPENSABLE / RETAINED`），再收子动作 | 唯一选中类别按前缀执行。插件只接收该计划中核准的对象与身份。仅实际发出写时更新 `lastClass`。传输失败也要回收回执 |
+| `publish` | 拆开无协调独立 Role 晋升、整 MS 完成和运行中状态。休眠 Role 不阻断在服晋升（[约束 C6](constraints.md)），取消 `settled-quotas` 注解写 | 独立 Role 晋升走 Bind。整 MS 晋升只在在服收敛完整复核后与状态一起条件写。业务批次后仅发布仍可信的事实 |
 
 ### 3.5 哪些操作可以并行
 
-对候选记录读到的版本和范围、将写的资源名及 UID、所需预算与执行后占用。首先排除与未核销请求共用写目标、依赖其结果或改变其成员集合的候选。整组操作覆盖 g 的全部实例，实例操作覆盖本 r 全部 rank。只读相同 PG 允许并行，改同一 PG 必须串行。不同实例仍须依次预扣共享预算、依赖容量、种子和父级健康。任何后续请求依赖前一个请求**成功**时，先返回观察，不能将二者并发发出。
+对候选记录读到的版本和范围、将写的资源名及 UID、所需预算与执行后占用。首先排除与未核销请求共用写目标、依赖其结果或改变其成员集合的候选。整组操作覆盖 g 的全部实例，实例操作覆盖本 r 全部 rank。**按[简化约束 C5](constraints.md)，当单元 `u` 处于 `Patch(I)` 时冻结该单元内部的子 Role 扩缩**，同一 MS 下的其他组照常自由扩缩。只读相同 PG 允许并行，改同一 PG 必须串行。不同实例仍须依次预扣共享预算、依赖容量、种子和父级健康。任何后续请求依赖前一个请求**成功**时，先返回观察，不能将二者并发发出。
 
-例如 N=3、U=2、S=0，三组原本均 Ready。第一组进入 I 后，第二组仍可获得一次独立原地许可，第三组会触及下限。随后扩到 4 时，等待镜像的组占空间，第四组只在新配额有缺口且准入通过时创建。缩到 2 时只从可选盈余中退，不撤销另一组的承诺。同组 decode 有实例级 I 时，prefill 仍可调量，前提是无需改变受锁资源且满足当前依赖。若共享信息不足以证明安全，只阻塞使用该信息的写。
+例如 N=3、U=2、S=0，三组原本均 Ready。第一组进入整组 I 后，其内部子 Role 扩缩冻结，但第二组仍可获得一次独立原地许可，第三组会触及下限。随后扩到 4 时，等待镜像的组占空间，第四组只在新配额有缺口且准入通过时创建。缩到 2 时只从可选盈余中退，不撤销另一组的承诺。同组 decode 有实例级 I 时，该实例内部不扩缩，同组未锁定的 prefill 仍可调量，前提是无需改变受锁资源且满足当前依赖。若共享信息不足以证明安全，只阻塞使用该信息的写。
 
 ### 3.6 有界执行与背压
 
@@ -167,7 +167,7 @@ Publish(observedView, blockers, verifiedOutcomes) -> conditions, nextWakeup
 1. 算一次最新配额。稳定历史为 A，目标为 B。模板独立时 `D[A]=P`、`D[B]=N−P`。同版归并，初建无基线全用目标。其他已知过渡版目标为零，仍可提供健康和依赖。三版并存时直接换到最终缺口，不恢复中间版本。
 2. 先用全部在场成员和当前进程可核实的请求计算物理占用、可用下限、总退出许可和健康退出许可。删除中的实例仍占物理空间。每次健康损失只扣一次，错误身份只保守计费。依据实际缺口执行先建、先退或原地更新。
 3. SG 模式在根池执行同一规划器，子 Role 的数量按所在组的应用历史落实。Role 模式先确定父级组数，再按组逐个规划同名 Role 池。依赖拓扑和 maxSkew 是候选合法性条件。无合法路径时报告阻塞，不凭空借用另一层额度。
-4. 精确配比、必要成员 Ready、无过渡版及相关在途才能到达分区或全量终点。缩零不晋升。合法变更滚动粒度时先核销已知请求，再按最新作用域计算。副本身份保持 Hash。
+4. 所有在服（正规模）精确配比、必要成员 Ready、无过渡版及相关在途才能到达分区或全量终点。缩零不晋升。Hash 模式下滚动粒度创建后不可变（[约束 C1](constraints.md)），副本身份保持 Hash。
 
 数值定义、反例、协调尾批和固定配额下界在[数量算法](rollout.md)。逐项输入、可观测事件及禁止动作由[字段契约](contract.md)和[复合契约](scenarios.md)约束。
 

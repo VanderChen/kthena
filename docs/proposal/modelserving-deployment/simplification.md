@@ -1,8 +1,8 @@
 # 整体调谐是否变简单了
 
-[总览](README.md) · [对外状态](states.md) · [复合场景](scenarios.md) · [创建与兼容](identity.md) · [数量与预算](rollout.md) · [生命周期](lifecycle.md) · [分层队列与 DFA](state-machine.md) · [验证](verification.md)
+[总览](README.md) · [简化约束](constraints.md) · [对外状态](states.md) · [复合场景](scenarios.md) · [创建与兼容](identity.md) · [数量与预算](rollout.md) · [生命周期](lifecycle.md) · [分层队列与 DFA](state-machine.md) · [验证](verification.md)
 
-**整体只部分达成。** 两套业务调谐各自承担一种身份，Index 继续维护已有行为。模式的唯一事实源是创建时确定的字段，更新受不可变校验保护。Q0 只做一次无状态分派，去掉了旧稿的六态绑定机和相关的进程内记录。对新建的 Hash 对象，两层数量算法和动作选择可以独立测试。
+**整体在 028 引入 [6 条显式简化约束（C1–C6）](constraints.md) 后得到进一步收口。** 两套业务调谐各自承担一种身份，Index 继续维护已有行为。模式的唯一事实源是创建时确定的字段，更新受不可变校验保护。Q0 只做一次无状态分派，去掉了旧稿的六态绑定机和相关的进程内记录。对新建的 Hash 对象，C1–C6 裁剪了现实生产极罕见的极端特性组合（在线切换滚动粒度、协调分量拆开晋升、净扩容套 `maxSkew`、`Patch` 期组内子扩缩、`settled-quotas` 持久注解、休眠 Role 阻断在服晋升），使三阶段单飞流水线和两层数量算法可以独立验证。
 
 | 衡量范围 | 设计上可以确认 | 仍要付出的成本 |
 | --- | --- | --- |

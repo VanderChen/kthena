@@ -1,6 +1,6 @@
 # 一 · 创建时选择模式与升级兼容
 
-[总览](README.md) · [版本和预算](rollout.md) · [资源与恢复](lifecycle.md) · [DFA](state-machine.md) · [验证](verification.md)
+[总览](README.md) · [简化约束](constraints.md) · [版本和预算](rollout.md) · [资源与恢复](lifecycle.md) · [DFA](state-machine.md) · [验证](verification.md)
 
 ## 1. 在创建时确定身份
 
@@ -65,7 +65,7 @@ has(self.spec) &&
 | 项目 | 沿用 | Hash 模式的行为 |
 | --- | --- | --- |
 | `spec.replicas`、`roles[].replicas` | 各默认 1，可为 0 | 只决定份数。`workerReplicas` 仍决定单实例 rank 集合，属于模板布局 |
-| `rolloutStrategy.type` | 默认 ServingGroupRollingUpdate。RoleRollingUpdate 使用每个 Role 的设置 | 只有一个层次做模板替换。角色池之间不借 P、S 或 U |
+| `rolloutStrategy.type` | 默认 ServingGroupRollingUpdate。RoleRollingUpdate 使用每个 Role 的设置 | 只有一个层次做模板替换；**在 Hash 模式下创建后不可修改**（与 `replicaIdentity / schedulerName / gangPolicy / roleCoordination` 一致，见[约束 C1](constraints.md)）。角色池之间不借 P、S 或 U |
 | 两层 `partition` | 默认 0，整数或百分数，向上取整 | 只给稳定版和当前目标版分配份数。灰度期增大 P 后主动补足稳定版，缩容先按版本盈余筛选。过渡版不占 P |
 | `maxUnavailable / maxSurge` | 默认 1 / 0，百分比分别向下 / 向上取整 | 未就绪的受保护成员也占用预算。终止计入物理上限，不给任何实例永久附加 surge 身份 |
 | `updateMethod / progressDeadlineSeconds` | 默认 Recreate。InPlace 限普通容器镜像差异，默认 1800 秒，最小 60 | 以一个更新单元扣减，部分 patch 不算完成。不支持时按原有回退事件处理 |
@@ -75,23 +75,23 @@ has(self.spec) &&
 | `revisionHistoryLimit` | 默认 10，允许 0 | 引用中的历史永不按非活跃上限裁剪 |
 | `status.*`、`/scale` | 字段和类型保留 | 版本完整性、灰度停点、空态、代表选择按下文定义 |
 
-沿用[业务准入](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/validator.go#L119-L265)。正 N 的生效层 P 和 U 不能超过 N，U 和 S 不得同时解析为零，S 可超过 100%，N+S 不越 int32。非生效层和 N=0 的普通预算只验格式，gang 和协调仍另验。角色名集合、插件等现有不可变规则保留。禁止 RoleRollingUpdate 配 ServingGroupRecreate。旧数据绕过校验时报告具体字段，拒绝危险动作，不能裁剪后继续。**Hash 增加控制器内部标记的写保护**，会影响直接修改这些保留键的客户端，见[可信边界](lifecycle.md)。
+沿用[业务准入](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/validator.go#L119-L265)。正 N 的生效层 MS UPDATE 准入仍校验 P 和 U 不超过 N、U 和 S 不同时解析为零，S 可超过 100%，N+S 不越 int32。非生效层和 N=0 的普通预算只验格式，gang 和协调仍另验。角色名集合、插件、有效调度器、gangPolicy、roleCoordination 等现有不可变规则保留；**Hash 模式新增两条创建/更新准入约束**：① `rolloutStrategy.type` 经规范化默认后在 UPDATE 中不可变（[约束 C1](constraints.md)）；② CREATE 时若 `roleCoordination` 根调用者依赖与显式 `gangPolicy`（`minMember` / `minRoleReplicas`）构成必现冷启动死锁，直接拒绝创建（[约束 C3](constraints.md)）。禁止 RoleRollingUpdate 配 ServingGroupRecreate。**Hash 增加控制器内部标记的写保护**，会影响直接修改这些保留键的客户端，见[可信边界](lifecycle.md)。
 
-**调量校验。** [现有 webhook 注册](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/charts/kthena/charts/workload/templates/kthena-controller-manager/component/validating-webhook.yaml#L66-L74)不含 `modelservings/scale`，/scale 写成功不能证明新规格合法。Index 延续现有预算检查。Hash 按新 N 重算每层有效参数，检查生效层 P、U 和驱逐门槛。例如正 N 的生效层 P>N，或 N=3 时 U=25% 且 S=0 导致两者都为零，均须报告具体约束并停发依赖该预算的动作。N=0 和非生效层的普通滚动预算只验格式，整数 P=1 不会阻止缩零。minAvailable>N 等驱逐约束、gang 和协调仍独立校验。任何分支都不能自动放宽参数或改投另一分支。
+**调量校验（受[约束 C4](constraints.md)简化）。** [现有 webhook 注册](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/charts/kthena/charts/workload/templates/kthena-controller-manager/component/validating-webhook.yaml#L66-L74)不含 `modelservings/scale`，`/scale` 只改变 `N` 而不会自动改写 `P / U / S`。Index 延续现有预算检查。Hash 按[简化约束 C4](constraints.md)将**纯扩缩/同版修复与滚动预算解耦**：运行期将有效分区钳位为 `P_eff = min(P, N)`（与 Kubernetes StatefulSet 一致，MS 本体 UPDATE 仍校验显式 `P <= N`）；当 `/scale` 把 `N` 调小导致 `U=0 && S=0`（例如 `U=25%, S=0` 从 4 缩到 3）时，仅阻断需要滚动换版的 `Roll` 动作并报告 `InvalidRolloutStrategy` / `InvalidHashSpec`，不阻断无换版的纯扩缩 `Scale`、同版修复 `Repair` 和 status 发布。`N=0` 和非生效层的普通滚动预算只验格式，整数 `P=1` 不会阻止缩零。`minAvailable > N` 等驱逐约束、gang 和协调仍独立校验。
 
 ### 2.1 让校验结果约束具体动作
 
-保留父资源现有准入和 `/scale` 写入口。对存量非法组合及子资源更新执行同一组复验。把每项错误记录为字段、范围、解析值、被阻动作和解锁条件。每个候选列出所需证据，取各条件的交集。任何一项不足即拒绝该候选。**不能以损失恢复为由引入新的损失。**
+保留父资源现有准入和 `/scale` 写入口。以下精简矩阵规定各异常范围对可执行动作的边界（取代 028 初稿的 5 档局部降级表）：**不能以损失恢复为由引入新的损失，也不能因滚动预算为 0 误阻无换版的纯扩缩或破坏 `Available=True`。**
 
-| 首个适用的证据范围 | 可继续的工作 | 绝对限制 |
+| 首个适用的范围 | 可继续的工作 | 绝对限制 |
 | --- | --- | --- |
-| 根身份、选主、写保护或全量观察不可信 | 按 Q0 或根 fence 保留事实并重查，无法可信发布时 skip | 无新业务写，不推进 observedGeneration |
-| 已确认单元身份或历史冲突 | 计入最坏占用，隔离该单元和依赖它的授权。独立池可继续 | 不给健康信用，不猜版本或删除目标 |
-| 正 N 的活动池 U/S 失效，N、模板和 D 仍确定 | 报实际数量和 InvalidHashSpec。可核销原承诺，补已知缺 rank。满足下述条件时可补同版整份净缺口 | 不开始主动退出、滚动、原地变更或借 S，不晋升该池 |
-| P 越界或目标分配不明 | 核销已提交写。有明确保留依据且无版本选择的缺 rank 可补 | 不猜比例，不新建版数未定的整份，不选退 |
-| 驱逐下限、gang 或协调约束失效 | 保留已有保护，核实承诺并报告字段。只放行能独立证明不违反相关约束的动作 | 禁止新增受影响损失和绕过启动条件。minAvailable=1、N=0 时禁止新清空 |
+| 根身份、选主、写保护或全量观察不可信 | 按 Q0 或根 `fence` 保留事实并重查，无法可信发布时 `skip` | 无新业务写，不推进 `observedGeneration` |
+| 已确认单元身份或历史冲突 | 计入最坏占用，隔离该单元（`Guard`）和依赖它的授权；独立池可继续 | 不给健康信用，不猜版本或删除目标 |
+| `/scale` 导致 `P > N`（运行期） | 自动钳位 `P_eff = min(P, N)`，纯扩缩、修复和换版均基于 `P_eff` 正常计算 | MS 本体 UPDATE 仍拒绝显式 `P > N`；不改写 spec |
+| 正 N 的活动池 `U=0 && S=0` | **纯扩缩 `Scale`（`A ≡ B` 或健康超量 `R > N` 缩回 `N`）、同版修复 `Repair`、原承诺 `Resume` 与状态发布均正常执行**；收敛后保持 `Available=True` | **仅阻断需要换版的 `Roll`**，在 `UpdateInProgress` 上报告 `InvalidRolloutStrategy` / `InvalidHashSpec`（指出字段与有效值），不借 `S`、不主动换版 |
+| 驱逐下限、存量 gang 或协调约束失效 | 保留已有保护，核实承诺并报告字段；只放行能独立证明不违反相关约束的动作 | 禁止新增受影响损失和绕过启动条件；`minAvailable=1, N=0` 时禁止新清空 |
 
-“核销”包括查明结果与完成已授权的原 UID 删除，不含重新选退、按失效配额新兑付 G 或新增故障删除。整份补量仅限已知单一等价版本、无未知占用、实际 H 为正、可证同版缺失，加入后物理总数不超过 N，且依赖、种子、PG、身份和其他保护全部独立通过。未发步骤若须使用非法值就留待重算。例中 4→3 后 U=25% 向下取整为零且 S=0，仍有四份时不能删。外部删除两份后按实物报告二，最多补一份同版，条件继续报错。修正配置后按最新 generation 重新评估。P=U=2 从 2→1 越界，改为零且其他约束合法时允许清空。
+以 `/scale` 把 `U=25%, S=0` 从 4 缩到 3 为例：若当前无换版需求（4 个同版健康副本），控制器直接执行 `Scale` 缩容到 3 并保持 `Available=True`，不再出现“缩容反被滚动预算锁死”或误触发 ModelBooster 摘流；若此时存在待执行的版本替换（`A → B`），则纯缩容/同版补缺仍可推进，换版 `Roll` 清晰报告 `InvalidRolloutStrategy` 等待运维调整 `U` 或 `S` 解锁。`P=U=2` 从 2 缩到 1 时运行期 `P_eff=1`，改为 0 且驱逐约束合法时允许清空。
 
 ## 3. 下游兼容
 

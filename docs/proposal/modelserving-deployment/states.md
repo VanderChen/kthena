@@ -1,6 +1,6 @@
 # ModelServing 有几个状态，谁来切换
 
-[提案](README.md) · [整体设计](design.md) · [内部状态机](state-machine.md) · [字段契约](contract.md)
+[提案](README.md) · [简化约束](constraints.md) · [整体设计](design.md) · [内部状态机](state-machine.md) · [字段契约](contract.md)
 
 ## 1. 两种身份模式，Hash 有三个互斥的主状态
 
@@ -50,10 +50,11 @@ Progressing ── 开始版本替换 ────────────►│
 
 **终点检查。** 全量要求各层数量、必要布局、Ready、状态引用和收尾一致。若本轮可用一次 MS 状态条件写完成全量晋升，晋升与 Available 一起生效，冲突则两者均不算成功。独立 Role 引用需要先行完成时用 `meta`。分区要求保留稳定版的池恰好达到 D，其他池也已完成，不能残留 X 或本轮需要继续处理的操作。零规模要求应该清空的对象与相关预约已清空，全局没有可服务目标，不晋升历史。单个 Role 为零不等于整个 MS 缩零。能确认阻塞但不可判明版本工作的场景归 pending 并报告原因。
 
-**在服收敛与版本晋升分别计算。** 先排除非法组合、未决写和必要收尾。根按 Zero、Partition、Full 的顺序检查。Full 代表正规模必要容量已按目标完整 Ready。另算 `canPromote`，要求所有应验证的模板均有成功应用的证据。零规模 Role 的模板与已验证历史不同且未实际运行时，单独记录该差异，不计作正在换版，不触发空建、额外滚动或重复重排。
+**休眠 Role 不阻断在服晋升（[约束 C6](constraints.md)）。** 根按 Zero、Partition、Full 的顺序检查。取消 028 初稿的 `Full` 与 `canPromote` 分裂及 `DormantRevisionPending` 特例：
 
-- 全部休眠时走清空终点。分区与休眠并存时保留 PartitionReached，消息附加未验证 Role。仅余休眠差异时，根 Full、公开 Available，`canPromote=false`，保留原 currentRevision（首次创建无已验证历史时保留空值）和新的 updateRevision，不晋升该 Role。唤醒后按最新配额实际运行再复核。
-- 同时看到两个不同的版本名不能推出休眠。先核实每个 Role 的数量、模板和未决状态。模板恢复等价时清除该提示，不制造补偿动作。
+- 全部 Role 均为零规模时走清空终点（`ScaledToZero`），不晋升稳定引用。
+- 分区与休眠并存时保留 `PartitionReached`，待在服分区收敛后可按常规规则晋升。
+- 当所有**在服（`replicas > 0`）**生效层均已按目标模板 B 完整 Ready、无过渡版及相关未决操作时，根 `Full`、公开 `Available / AllGroupsReady`，**正常同步推进 `currentRevision` 到 B**（彻底消除整组模式因含休眠 Role 导致 `currentRevision=""` 而破坏 `partition` 和回滚的问题，见 R-12）。若存在 `replicas == 0` 的休眠 Role，仅可在状态消息或事件中作说明性提示；当休眠 Role 未来从 `0 → k` 唤醒时，直接冷启动当前最新目标模板 B。
 
 ### 2.1 对外状态的完整 DFA
 
@@ -76,8 +77,7 @@ Progressing ── 开始版本替换 ────────────►│
 | --- | --- | --- | --- |
 | 初建、扩缩、修复或收尾 | Progressing / GroupProgressing | False，说明当前在处理的原因 | 不变 |
 | 换版、回滚、版本配比受阻 | UpdateInProgress / GroupsUpdating | False，说明当前在处理的原因 | 不变。独立完成的 Role 可先晋升 |
-| 全量终点 | Available / AllGroupsReady | False，UpdateInProgress 的 reason 为 RolloutComplete | 全部生效层满足时推进稳定引用 |
-| 在服全量达标，仅余休眠差异 | Available / AllGroupsReady | False，UpdateInProgress 的建议 reason 为 DormantRevisionPending | 消息点明未验证 Role 和版本，保留稳定引用 |
+| 全量终点（含存在休眠 Role 的在服全量达标） | Available / AllGroupsReady | False，UpdateInProgress 的 reason 为 RolloutComplete | 所有在服（`replicas > 0`）生效层满足时同步推进稳定引用；存在休眠 Role 时可在消息或事件中说明 |
 | 分区停点，含 P=N 且目标独立 | Available / PartitionReached | False，UpdateInProgress 的 reason 为 PartitionReached | 保留独立稳定引用和目标 |
 | 清空终点 | Available / ScaledToZero | False，UpdateInProgress 的 reason 为 ScaledToZero | 保留最后成功引用 |
 
@@ -93,7 +93,7 @@ Progressing ── 开始版本替换 ────────────►│
 | 观察 | 输出与解锁事件 |
 | --- | --- |
 | 读失败或无法信任快照 | skip，不发布新代状态。重读或缓存同步后重算 |
-| 已完整观察到非法规格 | 投影当前实数与已处理代次，有确切版本工作时 update，其余 pending。真条件的 reason 建议用 InvalidHashSpec，指出字段、有效值与影响范围。等待合法配置或独立进展 |
+| 滚动预算 `U=0 && S=0`（[约束 C4](constraints.md)） | 纯扩缩 `Scale`、同版修复 `Repair` 与状态发布不受影响，收敛后保持 `Available=True`（保护 ModelBooster）。仅在存在真实版本替换且 `Roll` 被阻时，保持 `UpdateInProgress` 并将 reason 置为 `InvalidRolloutStrategy`（或 `InvalidHashSpec`），指出字段、有效值与解锁条件 |
 | 原地操作到期但不可继续 | 保持 update，消息含原范围、承诺版、阻塞成员和可解锁条件。发去重事件 InPlaceRecoveryBlocked，等待实际进展 |
 | 有真实启动或退出需求，但所有协调路径被阻 | 仅启用协调时将阻塞条件置 True。说明所需历史、剩余依赖、计算上限或 GangDependencyBlocked，等待依赖、配置或 PG 变化 |
 | 正向有缺口，反向无缺口，或相反 | 空方向不产生阻塞。存在可执行协调动作时 False/ProgressAvailable。仅缺空间或健康时给出真实等待原因，不能误报协调完成 |
