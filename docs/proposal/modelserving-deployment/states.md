@@ -2,19 +2,56 @@
 
 [提案](README.md) · [简化约束](constraints.md) · [整体设计](design.md) · [内部状态机](state-machine.md) · [字段契约](contract.md)
 
+## 从一次查询读出服务处境
+
+接手一个“发布卡住”的服务，首先确认观察的代际，再看能提供多少容量，最后看控制器是否还有换版工作。先用目标对象的名称和命名空间设置 `MS_NAME`、`MS_NAMESPACE`。下面的查询只读 MS 本身。后续核对 Pod 和端点时，还要确保它们属于同一个 MS UID。
+
+```bash
+kubectl get modelserving "$MS_NAME" -n "$MS_NAMESPACE" -o json | jq '{
+  uid: .metadata.uid,
+  identity: (.spec.replicaIdentity // "Index"),
+  generation: .metadata.generation,
+  observed: .status.observedGeneration,
+  desiredGroups: .spec.replicas,
+  readyGroups: (.status.availableReplicas // 0),
+  stable: .status.currentRevision,
+  roleBaselines: (.status.roleCurrentRevisions // {}),
+  target: .status.updateRevision,
+  conditions: [.status.conditions[]? | select(.status == "True") |
+    {type, reason, observedGeneration, message}]
+}'
+```
+
+1. 若 `observedGeneration` 落后，旧的 `Available=True` 只能说明前一份规格的观察结果。读取失败时不能猜测新一代已经成功。
+2. 若 `Available=True` 且 `reason=PartitionReached`，到达的是用户设定的配比。此时继续等全量不会自动消除分区。若 `reason=ScaledToZero`，清空已经完成，服务没有可用组。
+3. 若 `UpdateInProgress=True`，再查原因和 `CoordinatedRoleRolloutBlocked`。发布中的这一轮可能在等待、修复或扩容。不要据此推断刚刚发出了一次换版请求。
+
+### 同样是两份 A 和四份 C，为什么计数不同
+
+在 Kind 中让 A → B 尚未完成时收到 C，最终停在 2A+4C。下面两行取自两个独立 MS 在 `Available=True / PartitionReached` 时的状态。各实例只有一个 entry。
+
+| 布局 | `replicas` | `availableReplicas` | `currentReplicas` | `updatedReplicas` |
+| --- | ---: | ---: | ---: | ---: |
+| 六个组，每组一份 decode，按组更新 | 6 | 6 | 2 | 4 |
+| 一个组，内部六份 decode，按 Role 更新 | 1 | 1 | 0 | 0 |
+
+四个字段都以**组**为单位。第二个 MS 的组完整可用，组内同时存在 A 和 C，无法算作纯 A 组或纯 C 组。两个零值在 JSON 中可以省略。把 `currentReplicas + updatedReplicas` 当作现存组数，或者当作目标流量比例，都会在这里得出错误结论。核对[组计数的实现](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_reconcile.go#L347-L395)时，应分别看 `complete` 和 `ready` 的来源。
+
 ## 1. 两种身份模式，Hash 有三个互斥的主状态
 
-**先看 `spec.replicaIdentity`。** 该字段决定谁负责写状态，创建后不能换路。省略或 Index 使用原条件更新逻辑，保持现有时序、Reason、计数和选择器，包括某些路径主条件未完全互斥的行为。升级不会为满足新投影批量修复 Index 状态。分派隔离时保留最近一次状态，用事件和指标说明原因。模式、滚动粒度、业务阶段三个概念彼此独立。
+**先看 `spec.replicaIdentity`。** 该字段决定谁负责写状态，创建后不能换路。省略或 Index 使用原条件更新逻辑，包括某些路径主条件未完全互斥的行为。028 另行修复了 Index 在容器未重启但 readiness 探针失败时继续高报可用组数的问题，见[验证对照](verification.md)。升级不会为满足新投影批量修复 Index 状态。分派隔离时保留最近一次状态，用事件和指标说明原因。模式、滚动粒度、业务阶段三个概念彼此独立。
+
+**Index 灰度的实际对照。** 同样六个 Pod 全部 Ready、保留旧版的停点上，Index 按组更新显示 `Available / AllGroupsReady`，按 Role 更新显示 `UpdateInProgress / GroupsUpdating`。这两条旧路径都不能套用 Hash 精确份额达标后的 `PartitionReached`。
 
 一个已成功投影状态的 Hash ModelServing（MS）在 **Progressing、UpdateInProgress、Available** 三者中恰有一个为 True。沿用 [v1alpha1 的四个 Condition 类型](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/apis/workload/v1alpha1/model_serving_types.go#L405-L478)。第四个 `CoordinatedRoleRolloutBlocked` 独立说明协调阻塞，不参与三选一。不新增 `status.phase`。
 
 | 主状态 | 进入条件 | 典型离开条件 |
 | --- | --- | --- |
-| `Progressing` | 初建未齐、单纯扩缩、同版修复、代表调整或清理尚未结束，且没有更高优先级的版本工作 | 目标全部满足进入 Available。此时收到要换版的模板则进入 UpdateInProgress |
+| `Progressing` | 初建未齐、扩缩中必要容量尚不足、同版修复、代表调整或清理尚未结束，且没有更高优先级的版本工作 | 目标全部满足进入 Available。此时收到要换版的模板则进入 UpdateInProgress |
 | `UpdateInProgress` | 当前需要换版、双向调整版本份数、回收过渡版，或相应操作尚未完成。即使预算阻塞、正在优先处理扩容也保持此状态 | 版本配比和健康均满足且相关工作结束进入 Available。撤销发布而只剩同版恢复时进入 Progressing |
-| `Available` | 已达到当前合法目标，全部必要成员完整可用，没有影响该目标的未决操作和清理。包括全量、分区停点和显式清空三个结果 | 新一轮换版进入 UpdateInProgress。无版本工作时，普通扩缩、同版缺员或失去 Ready 进入 Progressing。独立目标版失去所需 Ready 份额时进入 UpdateInProgress。重新观察仍满足目标时自环 |
+| `Available` | 已达到当前合法目标，全部必要成员完整可用，没有影响该目标的未决操作和清理。全量、分区停点和显式清空是三个终点。同版缩容且容量充足时还可维持可用，见下文 | 新一轮换版进入 UpdateInProgress。无版本工作时，普通扩缩、同版缺员或失去 Ready 进入 Progressing。独立目标版失去所需 Ready 份额时进入 UpdateInProgress。重新观察仍满足目标时自环 |
 
-`Available` 表达期望已收敛。灰度停点可能仍有两个版本，缩零后没有可路由副本。判断当前是否能提供容量，还要核对 `observedGeneration`、`availableReplicas` 和实际服务端点。`Progressing` 或 `UpdateInProgress` 也可能仍有很多可服务的副本。初次未写 status、缓存未完成同步、控制器停止、MS 正在删除均不会产生新的业务状态。
+`Available` 要结合 reason 解读。灰度停点可能仍有两个版本，缩零后没有可路由副本。判断当前是否能提供容量，还要核对 `observedGeneration`、`availableReplicas` 和实际服务端点。`Progressing` 或 `UpdateInProgress` 也可能仍有很多可服务的副本。初次未写 status、缓存未完成同步、控制器停止、MS 正在删除均不会产生新的业务状态。
 
 ### 1.1 读图时先看目标，再看动作
 
@@ -31,6 +68,18 @@ Progressing ── 开始版本替换 ────────────►│
 
 观察可以跳过中间状态。上图是常见路径，完整转移及自环按第 2.1 节判定。
 
+### 同版缩容时保留可用条件
+
+四个健康组已在同一稳定版本，`U=25%`、`S=0`。用户通过 `/scale` 缩到三组。下表按 Kind 的 MS watch 顺序列出关键变化。第一行中 spec 已经改变，旧状态尚未追上，单看 True 会漏掉这一步。
+
+| 时刻 | 期望组数 | status 中的现存组数 | Available | reason |
+| --- | ---: | ---: | --- | --- |
+| 规模写入，控制器尚未发布新观察 | 3 | 4 | True | AllGroupsReady |
+| 同版健康容量达到新目标，仍有退出要收尾 | 3 | 4 | True | ScalingDown |
+| 原组已退出，数量和目标一致 | 3 | 3 | True | AllGroupsReady |
+
+中间这一步适用 C4。必须有正的目标规模，健康组数至少为 N，稳定引用与目标相同，没有版本工作或优先报告的阻塞，并且能确认正在缩容。它允许控制器保留可用条件，同时继续清理。丢失必要的健康容量就不能再用这个理由。例如只有两组健康，目标三组，即便当前还有四个组，也要报告未满足目标。比较[状态选择分支](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_reconcile.go#L393-L420)时先找 `exact` 和 `blocker`，再找 `ScalingDown`。
+
 ## 2. 唯一投影规则
 
 **状态机输入是同一轮核实的事实。** 不读取队列长度作为状态，不把“本轮准备执行的动作”当成结果。纯观察函数计算下列谓词，并按从上到下首个命中选择唯一符号。以下使用 Hash 的数量规划器判定目标满足情况。
@@ -39,8 +88,8 @@ Progressing ── 开始版本替换 ────────────►│
 | --- | --- | --- | --- |
 | 1 | skip | MS UID 变化、删除、失租、缓存不完整、读取失败或无法形成可信快照 | 原 UID 停写或等待重读。保留上一次已发布值，不推进 observedGeneration |
 | 2 | update | 存在下述版本工作，且尚未达到可发布的终点 | UpdateInProgress |
-| 3 | pending | 没有命中前两项，仍有未满足的必要目标、进行中工作、已知阻塞或待收尾资源 | Progressing |
-| 4 | ready | 其余可信且满足终点的快照 | Available |
+| 3 | pending | 没有命中前两项，仍有未满足的必要目标、进行中工作、已知阻塞或待收尾资源，且不符合上文的同版健康缩容例外 | Progressing |
+| 4 | ready | 可信且达到终点，或满足同版健康缩容的可用条件 | Available |
 
 **怎样认定版本工作。** 对每个生效池，把已应用的非退出实例按模板等价性归并。版本差额的计算采用可观察到的实例，不用单独的 Q、G 代替已完成的实例。以下任意一条成立即为版本工作。
 
@@ -50,15 +99,15 @@ Progressing ── 开始版本替换 ────────────►│
 
 **终点检查。** 全量要求各层数量、必要布局、Ready、状态引用和收尾一致。若本轮可用一次 MS 状态条件写完成全量晋升，晋升与 Available 一起生效，冲突则两者均不算成功。独立 Role 引用需要先行完成时用 `meta`。分区要求保留稳定版的池恰好达到 D，其他池也已完成，不能残留 X 或本轮需要继续处理的操作。零规模要求应该清空的对象与相关预约已清空，全局没有可服务目标，不晋升历史。单个 Role 为零不等于整个 MS 缩零。能确认阻塞但不可判明版本工作的场景归 pending 并报告原因。
 
-**休眠 Role 不阻断在服晋升（[约束 C6](constraints.md)）。** 根按 Zero、Partition、Full 的顺序检查。取消 028 初稿的 `Full` 与 `canPromote` 分裂及 `DormantRevisionPending` 特例：
+**休眠 Role 不阻断在服晋升（[约束 C6](constraints.md#c6--无法证明过去发生了什么时如何决策)）。** 根按 Zero、Partition、Full 的顺序检查。取消 028 初稿的 `Full` 与 `canPromote` 分裂及 `DormantRevisionPending` 特例：
 
 - 全部 Role 均为零规模时走清空终点（`ScaledToZero`），不晋升稳定引用。
-- 分区与休眠并存时保留 `PartitionReached`，待在服分区收敛后可按常规规则晋升。
-- 当所有**在服（`replicas > 0`）**生效层均已按目标模板 B 完整 Ready、无过渡版及相关未决操作时，根 `Full`、公开 `Available / AllGroupsReady`，**正常同步推进 `currentRevision` 到 B**（彻底消除整组模式因含休眠 Role 导致 `currentRevision=""` 而破坏 `partition` 和回滚的问题，见 R-12）。若存在 `replicas == 0` 的休眠 Role，仅可在状态消息或事件中作说明性提示；当休眠 Role 未来从 `0 → k` 唤醒时，直接冷启动当前最新目标模板 B。
+- 仍保留不同稳定版份额时，达到配比报 `PartitionReached`，保留各自的稳定和目标引用。以后全量应用目标版本并满足就绪与完整性要求时才推进整版。
+- 全部在服 Role 已全量应用 B 且 Ready、没有过渡版和相关未决操作时，报 `Available / AllGroupsReady` 并推进 `currentRevision`。休眠 Role 不阻止晋升。若 B 已晋升且没有后续发布，休眠 Role 从零唤醒就使用 B。若期间又发布 C，仍须按稳定历史、模板等价性和当前分区重新算份额。
 
 ### 2.1 对外状态的完整 DFA
 
-初始 `Unreported` 表示从未发布过唯一主条件，属于控制器的初始观察，不写入 CR。接管时取已发布的唯一主条件，缺失或旧对象有多个主条件为 True 则从 Unreported 重新计算。列是已经互斥归约的输入，单元格给出 `δ(当前状态, 输入)`。本次目标完成的接受态为 Available。skip 只保留值，不表示新一代已经完成。
+初始 `Unreported` 表示从未发布过唯一主条件，属于控制器的初始观察，不写入 CR。接管时取已发布的唯一主条件，缺失或旧对象有多个主条件为 True 则从 Unreported 重新计算。列是已经互斥归约的输入，单元格给出 `δ(当前状态, 输入)`。主条件达到 Available 后，还要看 reason、版本和数量。ScalingDown 可能仍有额外实物，ScaledToZero 没有可用组。skip 只保留值，不表示新一代已经完成。
 
 | Public | skip | update | pending | ready |
 | --- | --- | --- | --- | --- |
@@ -73,10 +122,13 @@ Progressing ── 开始版本替换 ────────────►│
 
 [基线的主条件更新](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/utils/utils.go#L419-L529)只对部分组合互斥。新投影在一次 status 更新中确保三项齐全且恰有一个 True。保留其他控制器负责的条件。主条件取以下建议值，沿用常用 reason，新增值在本提案中定义。
 
+表中列出常见 reason。先排除终点，再看是否有需要报告的专用阻塞原因。若存在 `blocker`，使用具体原因，例如 `InvalidRolloutStrategy`。没有专用阻塞且只剩待清理项时还可能出现 `CleanupPending`。详见 [publish 中的判定顺序](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_reconcile.go#L392-L416)。
+
 | 输出 | 为 True 的 reason | 其余两个主条件 | 基线动作 |
 | --- | --- | --- | --- |
-| 初建、扩缩、修复或收尾 | Progressing / GroupProgressing | False，说明当前在处理的原因 | 不变 |
-| 换版、回滚、版本配比受阻 | UpdateInProgress / GroupsUpdating | False，说明当前在处理的原因 | 不变。独立完成的 Role 可先晋升 |
+| 同版缩容仍有足额健康容量 | Available / ScalingDown | False，不推断清理已完成 | 不变 |
+| 初建、容量未齐的扩缩、一般修复 | Progressing / GroupProgressing | False，说明当前在处理的原因 | 不变 |
+| 换版、回滚或配比调整进行中，无专用阻塞原因 | UpdateInProgress / GroupsUpdating | False，说明当前在处理的原因 | 不变。独立完成的 Role 可先晋升 |
 | 全量终点（含存在休眠 Role 的在服全量达标） | Available / AllGroupsReady | False，UpdateInProgress 的 reason 为 RolloutComplete | 所有在服（`replicas > 0`）生效层满足时同步推进稳定引用；存在休眠 Role 时可在消息或事件中说明 |
 | 分区停点，含 P=N 且目标独立 | Available / PartitionReached | False，UpdateInProgress 的 reason 为 PartitionReached | 保留独立稳定引用和目标 |
 | 清空终点 | Available / ScaledToZero | False，UpdateInProgress 的 reason 为 ScaledToZero | 保留最后成功引用 |
@@ -84,7 +136,7 @@ Progressing ── 开始版本替换 ────────────►│
 - MS 根 worker 是唯一 status 写者。按 UID、resourceVersion 和 generation 核对，旧快照不得覆盖新一代。同步 `status.observedGeneration` 和本控制器更新的各条件的 `observedGeneration`。后者表示已处理，不能用来证明成功。只有 Status 真值变化才推进 `lastTransitionTime`。Reason、Message 和计数变化仍可写入。全字段语义不变则不写。
 - [协调条件](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/role_rolling_update_coordinator.go#L266-L301)独立投影。协调未启用且原来没有此条件时不补写。因为依赖或偏差没有合法下一步时置 True 并给出首个稳定的阻塞 reason。可前进置 False/ProgressAvailable，达到分区或全量终点后置 False/RolloutComplete。沿用[协调准入对 reason 的判断](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/role_coordination_validator.go#L271-L329)，不能把因缺空间等待简单报告成协调完成。消息最多 512 个字符，给出首个受阻组、Role、版本及实际值和上限。
 - 阻塞、故障、不可调度和回滚不新增主条件。单个 Pod 不可调度时按实际影响更新 `unschedulableReplicas`，不把不能服务的同一组计入 `availableReplicas`。有关计数和混版见[状态投影](identity.md)。
-- [ModelBooster 当前读取 Available](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-booster-controller/controller/model_booster_controller.go#L233-L252)。实现前应按[决策记录](decisions.md)明确零副本含义，并验证只读一个条件的下游。
+- [ModelBooster 当前读取 Available](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-booster-controller/controller/model_booster_controller.go#L233-L252)。该适配路径继续使用 Index。接入 Hash 的新消费者要区分清空、配比达标与实际可路由容量。
 
 ### 3.1 从被拒的候选解释等待
 
@@ -93,7 +145,7 @@ Progressing ── 开始版本替换 ────────────►│
 | 观察 | 输出与解锁事件 |
 | --- | --- |
 | 读失败或无法信任快照 | skip，不发布新代状态。重读或缓存同步后重算 |
-| 滚动预算 `U=0 && S=0`（[约束 C4](constraints.md)） | 纯扩缩 `Scale`、同版修复 `Repair` 与状态发布不受影响，收敛后保持 `Available=True`（保护 ModelBooster）。仅在存在真实版本替换且 `Roll` 被阻时，保持 `UpdateInProgress` 并将 reason 置为 `InvalidRolloutStrategy`（或 `InvalidHashSpec`），指出字段、有效值与解锁条件 |
+| 滚动预算 `U=0 && S=0`（[约束 C4](constraints.md#c4--调整规模以后哪种动作失去了预算)） | 纯扩缩 `Scale`、同版修复 `Repair` 与状态发布不受影响，收敛后保持 `Available=True`。仅在存在真实版本替换且 `Roll` 被阻时，保持 `UpdateInProgress` 并将 reason 置为 `InvalidRolloutStrategy`。若独立的保护下限导致结构非法，则另报 `InvalidHashSpec` |
 | 原地操作到期但不可继续 | 保持 update，消息含原范围、承诺版、阻塞成员和可解锁条件。发去重事件 InPlaceRecoveryBlocked，等待实际进展 |
 | 有真实启动或退出需求，但所有协调路径被阻 | 仅启用协调时将阻塞条件置 True。说明所需历史、剩余依赖、计算上限或 GangDependencyBlocked，等待依赖、配置或 PG 变化 |
 | 正向有缺口，反向无缺口，或相反 | 空方向不产生阻塞。存在可执行协调动作时 False/ProgressAvailable。仅缺空间或健康时给出真实等待原因，不能误报协调完成 |

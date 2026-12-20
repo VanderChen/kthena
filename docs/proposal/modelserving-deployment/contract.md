@@ -6,6 +6,30 @@
 
 **对照范围。** runner 2.12 的 `docs/specs/modelserving-api-reference.zh-CN.md`，快照 `d62364daa5319748989dad5dc474b9ea237b4efa`。第 1 节对应 API，第 2–4 节对应 REV 和 ROL，第 5–7 节对应 CO、REC、EVI，第 8–10 节对应 SCH，第 11 节的分支差异见 MODE-04，第 12 节对应 PLG。ID 和 OBS 补充身份及对外状态。稳定编号用于指向规则，预期结果还须与[逐事件场景](scenarios.md)同时满足。另见[多副本换主的版本差异](decisions.md)。
 
+## 用一次请求串起这些规则
+
+假设评审意见是“发布过程中调高分区到底能否回滚”。不要孤立引用 ROL-06。按下面的顺序判断，同一个 `partition: 3` 可以有三种结果。
+
+1. **谁收到请求？** API-07/08 和 MODE 先确定对象身份。Index 保留绝对序号语义，缺省创建的对象也走这条路。Hash 才按稳定份额回滚。
+2. **这次请求能否落盘？** ROL-01…04 确定在哪一层解释 3。协调角色再过 CO-02/03。被拒时不能用新目标推导任何创建或退场。
+3. **3 份指哪个版本？** 按 REV-03 找稳定引用。N=5 且 A 仍稳定时，2A+3B 要换回一份 A，3A+2B 不动。若 B 已晋升，单独提高 P 不会再出现 A。
+4. **何时算实现了？** ROL-08/09 约束每一步，OBS-01…04 约束结果。一份 B 进入终止还没有释放物理位置。分区完成时引用可以不同，不能要求旧版数归零。
+
+### 旧编号与本次设计如何对应
+
+下方 12 族、70 条带编号的规则逐行保留[实施前的对照稿](https://github.com/VanderChen/kthena/blob/505f9a865627424f78a31e3b8eeebad9353c271d/docs/proposal/modelserving-deployment/contract.md)，供追踪原始要求。评审当前 Hash 行为时，请把表前的 **028 评审说明** 和 [C1–C6](constraints.md) 一起读。特别注意 ROL-10 的切换前提在 Hash 已不成立，REC-03 的两个概念在实现中用一个键编码。外部 runner 的文件和断言保持原样。
+
+| 原编号 | 在 028 中先核对什么 | 容易漏掉的边界 |
+| --- | --- | --- |
+| ROL-10、MODE | [C1](constraints.md#c1--创建时确定替换的单位) 比较 Hash 更新前后的有效粒度 | 省略与显式默认值等价。单独改变更新方法仍须按原地更新规则处理 |
+| REV-03、CO-05 | [C2](constraints.md#c2--谁要一起保留上一个稳定版本) 先排除零份 Role，再按依赖连通分量看晋升 | 已有独立稳定引用的 Role 与仍受依赖保护的 Role，主动回退的版本未必相同 |
+| SCH、CO-04 | [C3](constraints.md#c3--先验证能否冷启动再看替换进度) 把冷启动、实际净增长和原规模内替换分开 | 有新缺口仍要核对依赖和种子，净增长不借用替换进度 |
+| ROL-04、EVI-04 | [C4](constraints.md#c4--调整规模以后哪种动作失去了预算) 区分完整对象准入与 `/scale` 落盘后的运行时校验 | 新替换预算双零可能只限制换版。保护下限非法则不能清空 |
+| ROL-12、REC-02 | [C5](constraints.md#c5--原地更新期间冻结多大范围) 先看在途版本是否仍有份额 | 禁止因超时强杀，与安全退出过时盈余是两件事 |
+| API-05、REV-03、OBS-04 | [C6](constraints.md#c6--无法证明过去发生了什么时如何决策) 区分整对象清空、单个 Role 休眠和有歧义的缩容 | 全零不晋升。在服部分全量完成可以晋升。不能从多余的未就绪副本反推它一定来自缩容 |
+
+**查字段时注意版本。** 下文指向 `a8e74f66` 的链接用于对照旧接口。新字段以[开发版本的 API](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/apis/workload/v1alpha1/model_serving_types.go)和[受保护的标签与注解](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/apis/workload/v1alpha1/labels.go#L34-L37)为准。下文的 g、r、rank 分别是组身份、组内实例身份和实例内的成员位置。
+
 ## API · 对象、规模与模板
 
 字段以 [ModelServing](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/apis/workload/v1alpha1/model_serving_types.go)、[ServingGroup 与 Role](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/apis/workload/v1alpha1/servinggroup_types.go)、[CRD](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/charts/kthena/charts/workload/crds/workload.serving.volcano.sh_modelservings.yaml) 和启用的 [validating webhook](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/validator.go) 为准。下文用 `R` 表示字段路径 `spec.template.roles[]`，`Sg` 表示 `spec.rolloutStrategy.rollingUpdateConfiguration`，`Strategy` 表示 `spec.rolloutStrategy`。默认值包含省略父对象时控制器使用的有效值。未列为不可变的业务字段可随合法更新改变。
@@ -31,7 +55,11 @@
 | IDX-04 沿用 | 重启、故障、驱逐、原地更新 | 依据在用版本的故障范围、宽限、应用历史、原 UID 和进度判断。不得套用 Hash 的删除标记、补缺与按份数回滚语义。事件入口调整后须对照旧镜像逐步回归 |
 | IDX-05 沿用 | 状态与采样 | 沿用原条件、版本进度及 `/scale` 首 Role 的 0 号 entry 规则，含空组清单路径。首 Role 为零或 0 号不在时保留原采样行为。不得给旧 Pod 回填 Hash 代表标签。内置采样沿用用户过滤 |
 
+**Index 回归时另外看两点。** 仅丢失 Ready 后，控制器要刷新可用组数，不能为此替换 Pod。驱逐预演不能留下真实预约。两处都可能改变与 027 比较时看到的状态或写入次数。关于同名重建时 Index 旧预约的例外，见[驱逐与恢复](lifecycle.md)和[实际验证范围](verification.md)。
+
 ## REV · 发布、等价与历史
+
+> **028 评审说明**　REV-03 的逐 Role 晋升适用于无依赖的独立 Role。同一活动依赖分量必须在所有期望组内都达到全量目标，才共同提交新基线。期望数为零的 Role 不充当就绪证据，也不阻断在服分量。详见 [C2 和 C6](constraints.md)。
 
 | 编号 | 判定对象 | 契约 |
 | --- | --- | --- |
@@ -41,6 +69,12 @@
 | REV-04 修订 | `spec.revisionHistoryLimit` | 非负 int32，默认 10。只裁剪未引用历史，0 也保留稳定和目标、Role 基线、过渡版、终止成员、辅助物、原地更新和已知未决请求引用。重启清点完成前不裁剪。元数据与状态交错时保护并集。历史丢失、异主或不可解码时隔离受影响范围，报告历史名，不推断为过量旧版 |
 
 ## ROL · 两层策略与分区
+
+> **028 评审说明**　下表是原约束，审阅 Hash 时带入三个条件。
+>
+> - **ROL-04** 描述完整对象准入。`/scale` 改变分母后，按 [C4](constraints.md#c4--调整规模以后哪种动作失去了预算) 重算。双零仅限制需预算的新换版。
+> - **ROL-10** 讨论的是“准入允许时”的推演。C1 禁止在线更换 Hash 有效粒度。SG 与 Role 间的修改在准入时拒绝，不能执行表中的迁移步骤。
+> - **ROL-12** 中的补建前提是 B 仍有份额。C5 冻结单元内部伸缩。B 变成过时盈余时，按[两道安全门](state-machine.md#原地更新遇到下一次发布)判断等待或申请退出。禁用故障恢复不会使过时份额永久受保护。
 
 | 编号 | 字段 | 契约 |
 | --- | --- | --- |
@@ -56,6 +90,10 @@
 | ROL-10 修订 | 切换粒度 | 准入允许时先结算已发操作。SG 转 Role 先按新组数处理多余组，再投影各 Role。Role 转 SG 先安全去除多余成员，按整 MS 稳定历史判断，仍混版者按整组过渡版处理。不得只改标签宣告完成 |
 | ROL-11 沿用与修订 | `Strategy.updateMethod`、`Strategy.progressDeadlineSeconds` | 默认 Recreate。InPlace 仅适用于普通容器镜像差异、兼容的插件和重启策略且 U>0，保留 Pod UID。不支持时回退 Recreate 并报 InPlaceUpdateFallback。临时健康余量不足或历史不明时等待。时限仅用于原地更新，默认 1800 秒，显式值至少 60 秒 |
 | ROL-12 修订 | 部分原地更新 | 已提交单元只占一份目的版，不给 Ready 信用。成员全部实际生效且 Ready 才结清。更新中又发 C，原操作先完成或按超时策略恢复。可证目的版 B 时，局部缺员按 B 补，新 UID 不接收旧补丁。None 或宽限 −1 不因超时强删 |
+
+**ROL-08 待核对的两处差异。** 上表是设计目标。[当前 Hash 比较函数](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_plan.go#L235-L263) 先看原许可重试、不可调度和 Ready，再按[整个版本顺序](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_plan.go#L30-L35)比较过渡版 X、稳定版 A、目标版 B，最后比较成员删除成本之和和池内 ID。[读取成本](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/binpack_scaledown.go#L112-L120)用 Pod 注解，[实例汇总](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_pools.go#L138-L147)后再做[组汇总](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_pools.go#L210-L221)。这里没有额外的装箱评分。
+
+用一个静态反例区分两种预期。2A+2B 全部健康，缩到 N=2、P=1、S=1、U=0，无依赖、驱逐或未决许可。两版都多一份。若每份 A 的成本为 100、B 为 −100，按[数量算法第 4 步](rollout.md#3-从配额得到唯一操作)的设计排序应当先退 B。当前比较函数先比较 A 与 B 的类别，第一份会选 A。即使最终都是 1A+1B，实际退场顺序也会改变。检查保留份数无法证明候选顺序一致。这里依据代码推演，尚无这组输入的独立集群观测。
 
 ## CO · 同组 Role 协调
 
@@ -76,6 +114,8 @@
 | ID-03 新增 | 权限与冲突 | 开放 Hash 前独立保护版本引用、子对象身份、原地和删除标记。模板、插件或未经授权客户端不得写入内部意图。保护启用前的同名注解不能自动获信。异主、混代、重复 rank 或矛盾历史均不获健康信用，隔离受影响范围。不阻止正常外部删除和 owner GC |
 
 ## REC · 故障与重启
+
+> **028 评审说明**　REC-03 中的 scope 和 target 是概念名称。查看实际 Pod 时请用 `modelserving.volcano.sh/deletion-target` 查找[单键编码](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_write.go#L40-L45) `<MS UID>/<Pod UID>/<role 或 group>`，再核对受控成员的身份与所属范围。不要按旧表里的名字寻找第二个注解。
 
 | 编号 | 输入或证据 | 契约 |
 | --- | --- | --- |
@@ -116,7 +156,11 @@
 | EVI-04 沿用 | 门槛与拒绝 | 非负整数或 0%…100%，两类百分比都向上取整。最低数不得超过基数。最大不可用整数可超基数，换算最低数为 `max(0,基数−允许损失)`。基数为零放行。其余情况下新损失要求可用数严格大于最低数。例如 3 份、驱逐 maxUnavailable=25% 可损失 1 份，同值滚动 U 为 0 |
 | EVI-05 沿用与修订 | [预约与去重](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/eviction_handler.go) | 已不可用单元内，目标 Pod 已不 Ready 或单元已有有效预约可放行，否则仍检查余量。Hash 须按完整历史布局判断可用性，缺员不能因幸存者 Ready 提前释放预约。因门槛或预约写入失败拒绝时返回 429 和原因。预约按逻辑单元绑定触发 Pod，默认 TTL 60 秒。根和 webhook 将可见预约、退出、终止、故障按适用层去重。跟踪 ConfigMap 只记驱逐，未启用时不依赖它。并发驱逐和滚动缺少跨对象原子保证 |
 
+**预约和预演。** `?dryRun=All` 和 `deleteOptions.dryRun` 都要校验是否可以驱逐。允许预演不会消耗下一笔真实驱逐的额度。同名新建的 MS 必须重新核对 UID。涉及 Hash 时，旧预约不能转交新对象。对 Index 到 Index 的旧行为单独留有回归记录。
+
 ## OBS · 状态、扩缩与诊断
+
+> **028 评审说明**　OBS-04 的改量有一个需要单独看的例外。同版纯缩容、健康容量已足且无更高优先级阻塞时可保持 `Available / ScalingDown`。这时可能还有额外的 Pod 等待删除，详见[实测轨迹](states.md#同版缩容时保留可用条件)。
 
 | 编号 | 字段 | 契约 |
 | --- | --- | --- |
@@ -128,6 +172,8 @@
 | OBS-06 新增 | 事件与重试 | 同一 MS UID 统一归并事实，按根级决定授权并反馈状态。阻塞给出作用域、目标、实数及首个原因。无变化不重复写状态。事件不能充当删除、晋升或恢复授权。涉及历史、读失败和身份冲突的操作等待核清，独立安全范围可继续 |
 
 ## MODE · 模式选择与独立调谐
+
+> **028 评审说明**　MODE-02 为设计目标。当前两个分支均按根身份分派，Index 仍有[直接回调写入](design.md#当前实现的边界)。涉及 Hash 时拒绝旧的异主预约。Index → Index 仍可能重绑旧的非 controller 预约。此处须对照[实际验证边界](verification.md#存量模式与未验证的边界)，不能把目标直接当作升级保证。
 
 | 编号 | 时点 | 用户可核查的承诺 |
 | --- | --- | --- |
