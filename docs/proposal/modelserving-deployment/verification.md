@@ -128,11 +128,11 @@ R-10 关心两件事。已经稳定的对象是否仍然不断读取子对象？
 **设计期可验证部分。** 在基线运行现有定向 Go 测试，确认两层恢复序号、旧历史、分区、PG 和协调边界。离线读取 Hash 的对外状态表和三张内部转移表，逐行验证符号唯一、全定义、闭包、结构可达、终态与关键轨迹。对单池 Recreate 从所有全健康 A/B/X 组合（总数 0…N+2）探索。N=1…4，P、U=0…N，S=0…2，过滤 U=S=0。每步最多授权一项，环境可让任一 Q 变 W、W 变 R、T 消失。需要检查以下性质。
 
 - 创建不突破上限和版本目标，主动退完不低于该版应保留数，健康不低于 `min(动作前健康,N−U)`。
-- 固定目标且所有环境动作能成功时，`(Σ abs(C−D), 2ΣQ+ΣW+T)` 按字典序严格下降。无后继只发生在目标全 Ready、无残留时。该结论仅覆盖模型的状态范围。
+- 固定目标且所有环境动作能成功时，`(Σ abs(C−D), 2ΣQ+ΣW+T)` 按字典序严格下降。无后继只发生在目标全 Ready、无残留时。该结论仅覆盖模型的状态范围。[本轮份额](rollout.md#13-发布中的本轮份额)（029）在有缺口时会先多建 A 再换掉，按终点份额计算的第一项会暂时变大，实现时这条递减性质要重新证明。
 
 **创建与分派分别验证。** 对照[准入矩阵](identity.md)枚举缺字段、显式值、旧客户端 PUT、PATCH 和非法值，检查同一 UID 的有效模式不可改变。独立核对[入口分派表](state-machine.md)中的每格及前置条件优先级。无写资格时两个处理器均不得执行，合格对象只执行匹配分支。对 N=0 的新建 Hash 与缩零的已有 Hash 分别验证首次扩容配比。离线检查不执行 API Server 的裁剪、默认化、CEL 和 webhook，实施时用真实 CRD 和旧客户端逐项重放。
 
-**动作下界单独验证。** 取 N=1…6，P=0…N，(U,S) 为 (0,1)、(1,0)、(1,1)。从总数 0…N+2 的全健康稳定版、目标版和过渡版组合开始，目标固定。每次创建或退出只消耗对应的一份剩余动作，环境回执不改变它，收敛时两项余量均为零。因此这些路径的 Recreate 创建数、退出数分别等于[动作下界](rollout.md)中的 N−K、m−K。九个具体算例从变更后的快照开始，包括 P 增减、切回 B 以及 P=0、P=N。
+**动作下界单独验证。** 取 N=1…6，P=0…N，(U,S) 为 (0,1)、(1,0)、(1,1)。从总数 0…N+2 的全健康稳定版、目标版和过渡版组合开始，目标固定。每次创建或退出只消耗对应的一份剩余动作，环境回执不改变它，收敛时两项余量均为零。因此这些路径的 Recreate 创建数、退出数分别等于[动作下界](rollout.md)中的 N−K、m−K。九个具体算例从变更后的快照开始，包括 P 增减、切回 B 以及 P=0、P=N。总数少于 N 且发布未完成的初态在 029 下会先补 A，建退数可以高于这个下界，单独核对。
 
 **恢复边界单独验证。** 将单一删除范围内 1…5 个成员分别设为缺失、未标记、已标记、同名新 UID。检查部分标记和整范围退出互斥、未标记的兄弟不获续删授权、同名新 UID 不继承旧授权。对照初建、离线缺员、当前进程已证实外部丢失、只剩 PG 和无任何身份时的分支。
 
@@ -171,7 +171,7 @@ Index 保持原有行为并接收必要的安全和正确性修复，新增调�
 
 ## 6. 028 检视项的设计验收
 
-以下是修订后的**预期**。每行的“027 检视”链接回到[原报告](https://github.com/VanderChen/kthena/blob/d4e0f15493e26aed0550c7558b0eb918a935bae0/docs/proposal/modelserving-deploy-review.md)的对应段落。报告描述初版的风险，修复建议需要接受 C1–C6 与预算检查。例如 R-07 在 U=0 时仍可能补旧 A，详见[原始三组的推演](state-machine.md#对照最初的三组场景)。[第 7 节](#7-这次实现实际验证了什么)按同一编号给出观察和测试入口。
+以下是修订后的**预期**。标有 029 的内容是其后的设计修订，`1e8a1a24` 尚未实现。每行的“027 检视”链接回到[原报告](https://github.com/VanderChen/kthena/blob/d4e0f15493e26aed0550c7558b0eb918a935bae0/docs/proposal/modelserving-deploy-review.md)的对应段落。报告描述初版的风险，修复建议需要接受 C1–C6 与预算检查。例如 R-07 在 U=0 时仍可能补旧 A，详见[原始三组的推演](state-machine.md#对照最初的三组场景)。[第 7 节](#7-这次实现实际验证了什么)按同一编号给出观察和测试入口。
 
 027 的旧构建实验仅证明输入可达。检查时固定 MS UID、generation、实物、未决写和时间，分别记录根符号、实际发出的 UID、预算前后值、条件与下一次唤醒。每个用例再打乱 LIST 顺序、重复同一事件、模拟 409 或切主，区分有证据与失证两种输入。
 
@@ -179,11 +179,11 @@ Index 保持原有行为并接收必要的安全和正确性修复，新增调�
 | --- | --- | --- |
 | R-01 | 只标 entry 后换主，worker 存活；另验退场期迟到未标记 Pod　[027 检视](https://github.com/VanderChen/kthena/blob/d4e0f15493e26aed0550c7558b0eb918a935bae0/docs/proposal/modelserving-deploy-review.md?plain=1#L91-L107) | `Scan → Marked → Build`。仅删已标原 UID；父组获判 `FATE_RETAINED` 时补相同 r 的新 entry，获判 `FATE_DISPENSABLE`（含 `U>0 && S>0`）时不补，不扩大旧标记。退场期迟到 Pod 经 epoch `SealGuard → Gone` 交接给新 epoch `Scan`，绝不复活旧机 |
 | R-02 | 先比较主资源 UPDATE 与 `/scale`，U=25%、S=0，4→3。再用另一对象先启动 A→B，B 未就绪时通过 `/scale` 降到 3　[027 检视](https://github.com/VanderChen/kthena/blob/d4e0f15493e26aed0550c7558b0eb918a935bae0/docs/proposal/modelserving-deploy-review.md?plain=1#L111-L127) | 健康同版经子资源缩容时保持 Available。已在换版的对象报 `InvalidRolloutStrategy`，只限制新替换。若先缩到 3，再提交未改预算的换版 UPDATE，准入拒绝。另验整数 P 越界的运行时钳位、`minAvailable=1` 时清零报 `InvalidHashSpec`、读失败跳过发布 |
-| R-03 | SG 两个 Role 原地切 B，局部补出的 B 始终 Pending，再发 C；另测 `None / -1` 与同组 Role 扩缩　[027 检视](https://github.com/VanderChen/kthena/blob/d4e0f15493e26aed0550c7558b0eb918a935bae0/docs/proposal/modelserving-deploy-review.md?plain=1#L131-L156) | I 计 B 一份，处于 `Patch` 的单元冻结其内部子 Role 扩缩（C5），同 MS 其余组照常扩缩。B 仍需时原成员故障经 `Patch.fault → Repair` 处理，替代 B Pending 超期报 `InPlaceRecoveryBlocked` 不循环删除。发 C 后 B 归 X：`U=0、S=1` 时经 `hold_obsolete` 让给 `Roll(CREATE C)`；满足 Gate A（`R>=N`）或 Gate B（到期/切 Recreate + 独立预算，**含 `None / -1`**）经 `exit_obsolete` 首标转 T |
+| R-03 | SG 两个 Role 原地切 B，局部补出的 B 始终 Pending，再发 C；另测 `None / -1` 与同组 Role 扩缩　[027 检视](https://github.com/VanderChen/kthena/blob/d4e0f15493e26aed0550c7558b0eb918a935bae0/docs/proposal/modelserving-deploy-review.md?plain=1#L131-L156) | I 计 B 一份，处于 `Patch` 的单元只暂缓给打补丁的 Role 加成员（C5，029；`1e8a1a24` 冻结单元内全部子 Role 扩缩）。缩容和其他 Role 照常，同 MS 其余组照常扩缩。B 仍需时原成员故障经 `Patch.fault → Repair` 处理，替代 B Pending 超期报 `InPlaceRecoveryBlocked` 不循环删除。发 C 后 B 归 X：`U=0、S=1` 时经 `hold_obsolete` 让给 `Roll(CREATE C)`；满足 Gate A（`R>=N`）或 Gate B（到期/切 Recreate + 独立预算，**含 `None / -1`**）经 `exit_obsolete` 首标转 T |
 | R-04 | 协调链路 `F → D`（及三层 `F → D → E`）灰度与 `A → B → C`；另测独立无协调 Role 与 PG 校验失败　[027 检视](https://github.com/VanderChen/kthena/blob/d4e0f15493e26aed0550c7558b0eb918a935bae0/docs/proposal/modelserving-deploy-review.md?plain=1#L160-L178) | 按约束 C2：同一 `RoleCoordination` 连通分量共同晋升稳定基线，消除 D 先晋升导致的回滚死锁；无依赖独立 Role 仍可独立晋升 `A[r]`。三版并发及部分原地 PATCH 换主后，反向依赖闭包仅在有界历史集 `H'` 内查证，跨历史拼接半条闭包不通过，未切换的 entry 仍保留 `D-A`。缺共享 PG 或本 Role Service 不晋升 |
-| R-05 | 显式 `gangPolicy` 与 `roleCoordination` 冷启动闭环；另测 `N=(2,10), P=10%, maxSkew=10%` 固定换版与新组扩容　[027 检视](https://github.com/VanderChen/kthena/blob/d4e0f15493e26aed0550c7558b0eb918a935bae0/docs/proposal/modelserving-deploy-review.md?plain=1#L182-L206) | 按约束 C3：CREATE 准入直接拒绝必现冷启动死锁的 `RoleCoordination + 显式 gang` 组合（运行期保留 `GangDependencyBlocked` 兜底）；守住 `CO-04`：`maxSkew` 仅限制换版替换（固定规模停在 6），**新组冷启动与净扩容 `H` 正常补齐至 `10/10`（1A+9B）**，无需单次整份丢失特例账本。零缺口不报假阻塞 |
-| R-06 | N=2、P=1、U=0、S=1，半灰度 `abb` 全未就绪。对照健康超量、从等待中改变 P 和合法地取消额外容量　[027 检视](https://github.com/VanderChen/kthena/blob/d4e0f15493e26aed0550c7558b0eb918a935bae0/docs/proposal/modelserving-deploy-review.md?plain=1#L212-L228) | 不写 `settled-quotas`。`abb` 保守等待。R>N 时可按余量退出。已观察同池的缩容等待后调 P 至端点，或合法改为 S=0、U=1，再核对可退资格。首次仅见 P=0 不能推断曾缩容。`aabb`、N=3、P=0、S=2、U=0 可建第五份，不能建第六份 |
-| R-07 | `N=1`，A 组缺一实例，当前想换 B，覆盖 `(U=1,S=0)`、`(U=1,S=1)`、`(U=0,S=1)`　[027 检视](https://github.com/VanderChen/kthena/blob/d4e0f15493e26aed0550c7558b0eb918a935bae0/docs/proposal/modelserving-deploy-review.md?plain=1#L232-L240) | Phase 2 命运划分：`(U=1,S=0)` 与 `(U=1,S=1)` 下父组均获判 `FATE_DISPENSABLE`，屏蔽子级新建旧 A，直接 `Roll`（前者先退留 G，后者先建 B）；`(U=0,S=1)` 下父组 `FATE_RETAINED`，先补齐再并行等就绪。首标前变代重算 |
+| R-05 | 显式 `gangPolicy` 与 `roleCoordination` 冷启动闭环；另测 `N=(2,10), P=10%, maxSkew=10%` 固定换版与新组扩容　[027 检视](https://github.com/VanderChen/kthena/blob/d4e0f15493e26aed0550c7558b0eb918a935bae0/docs/proposal/modelserving-deploy-review.md?plain=1#L182-L206) | 按约束 C3：CREATE 准入直接拒绝必现冷启动死锁的 `RoleCoordination + 显式 gang` 组合（运行期保留 `GangDependencyBlocked` 兜底）；守住 `CO-04`：`maxSkew` 仅限制换版替换（固定规模停在 6），**新组冷启动与净扩容 `H` 正常补齐至 `10/10`**，版本按[本轮份额](rollout.md#13-发布中的本轮份额)划分为 4A+6B（029；`1e8a1a24` 建成 1A+9B），无需单次整份丢失特例账本。零缺口不报假阻塞 |
+| R-06 | N=2、P=1、U=0、S=1，半灰度 `abb` 全未就绪。对照健康超量、从等待中改变 P 和合法地取消额外容量　[027 检视](https://github.com/VanderChen/kthena/blob/d4e0f15493e26aed0550c7558b0eb918a935bae0/docs/proposal/modelserving-deploy-review.md?plain=1#L212-L228) | 不写 `settled-quotas`。`abb` 保守等待。R>N 时可按余量退出。已观察同池的缩容等待后调 P 至端点，或合法改为 S=0、U=1，再核对可退资格。调 P 放行时 `abb` 退一份 b 再补到 `aab`，原 a 的 UID 保留；`aBb` 调 P 到 0 时一份也不退（029；`1e8a1a24` 两种现场都退 a）。首次仅见 P=0 不能推断曾缩容。`aabb`、N=3、P=0、S=2、U=0 可建第五份，不能建第六份。第五份是 A（`aaabb`，029；`1e8a1a24` 建 B） |
+| R-07 | `N=1`，A 组缺一实例，当前想换 B，覆盖 `(U=1,S=0)`、`(U=1,S=1)`、`(U=0,S=1)`　[027 检视](https://github.com/VanderChen/kthena/blob/d4e0f15493e26aed0550c7558b0eb918a935bae0/docs/proposal/modelserving-deploy-review.md?plain=1#L232-L240) | Phase 2 命运划分：`(U=1,S=0)` 与 `(U=1,S=1)` 下父组均获判 `FATE_DISPENSABLE`，屏蔽子级新建旧 A，直接 `Roll`（前者先退留 G，后者先建 B）；`(U=0,S=1)` 下父组 `FATE_RETAINED`，先补齐再并行等就绪。首标前变代重算。以上以 B 能创建为前提；B 创建被拒且先退已停等情况下父组判 `FATE_RETAINED`，照常补员（029） |
 | R-08 | 3 组下限 2，受损组内分别驱逐 Ready entry 与未就绪 worker　[027 检视](https://github.com/VanderChen/kthena/blob/d4e0f15493e26aed0550c7558b0eb918a935bae0/docs/proposal/modelserving-deploy-review.md?plain=1#L244-L257) | 无预约时前者拒绝，后者允许。另测同一有效预约、预约过期、同名换 UID |
 | R-09 | Hash MS 在 UPDATE 中尝试切换 `rolloutStrategy.type`（`SG ↔ Role`）或更改有效调度器　[027 检视](https://github.com/VanderChen/kthena/blob/d4e0f15493e26aed0550c7558b0eb918a935bae0/docs/proposal/modelserving-deploy-review.md?plain=1#L261-L264) | 按约束 C1：准入直接拒绝 Hash 模式下修改 `rolloutStrategy.type`，不再产生在线跨模式混组；有效调度器同样不可变，孤立 PG 有引用不删，同组异常历史冲突走 `Guard` 且不依赖 LIST 顺序 |
 | R-10 | 两组各三 entry，无 PG 和插件，重复相同快照后再注入事件　[027 检视](https://github.com/VanderChen/kthena/blob/d4e0f15493e26aed0550c7558b0eb918a935bae0/docs/proposal/modelserving-deploy-review.md?plain=1#L270-L273) | 对照 027 单轮 7 读 0 写。分别统计稳态、重建、回收路径 LIST 次数与对象数。核验批量截断、限流、漏 watch、最早期限、仅实际发出写才更新 `lastClass`、空闲无固定轮询及无状态重复写 |
@@ -205,8 +205,8 @@ Index 保持原有行为并接收必要的安全和正确性修复，新增调�
 | **R-02** · C4 | 4→3 同版缩容完成。另一对象先发 B、后缩容，双零预算使后续换版报 `InvalidRolloutStrategy`，保护下限非法时另报 `InvalidHashSpec` | [缩容到双零预算](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/test/e2e/controller-manager/model_serving_hash_test.go#L505)和[读失败不得写入](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_execution_test.go#L71) |
 | **R-03** · C5 | 需要的替补 B 持续 Pending 时报告具体 Pod，未循环替换。改为 C 后在有健康余量或独立额度时退出过时 B | [规则顺序](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_pipeline_test.go#L119)和[独立额度](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_pipeline_test.go#L501) |
 | **R-04** · C2 | F 仍 Pending 时，有依赖的 D 没有先晋升，无依赖的 D 已记新基线。三层链 A→B→C 换主后，B 依 F、D、E 的顺序退出。退出顺序本身不能证明晋升原子性 | [反向路径](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_pipeline_test.go#L217)和[兄弟失败之前提交基线](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_execution_test.go#L569) |
-| **R-05** · C3 | 显式冷启动死锁被拒。2/10 的固定规模对照中大池只切入 6 份 B，新组和净扩容则可达到 1A+9B | [冷启动校验](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/webhook/replica_identity_test.go#L370)和[内部节点](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_pipeline_test.go#L658) |
-| **R-06** · C6 | 全未就绪的 `abb` 保守等待。先观察到等待，再改 P 到端点，或同时改为 S=0、U=1，均能继续缩容。`aabb` 可出现第五份，未出现第六份。没有写入 `settled-quotas` | [释放分区时切主](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_pipeline_test.go#L753) |
+| **R-05** · C3 | 显式冷启动死锁被拒。2/10 的固定规模对照中大池只切入 6 份 B，新组和净扩容则可达到 1A+9B（029 后的预期改为 4A+6B） | [冷启动校验](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/webhook/replica_identity_test.go#L370)和[内部节点](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_pipeline_test.go#L658) |
+| **R-06** · C6 | 全未就绪的 `abb` 保守等待。先观察到等待，再改 P 到端点，或同时改为 S=0、U=1，均能继续缩容。`aabb` 可出现第五份，未出现第六份。没有写入 `settled-quotas`（029 后要求第五份是 A，放行时退 b 而不是 a） | [释放分区时切主](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_pipeline_test.go#L753) |
 | **R-07** · 父组命运 | 缺员旧组在 U/S=1/0、1/1 时均未补旧 A，0/1 时先补 A | [三个预算的判定](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_pipeline_test.go#L154)和[提交前配置变更](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_execution_test.go#L188) |
 | **R-08** · 驱逐 | 三组下限为二，无预约时，同一受损组内 Ready entry 的驱逐预演被拒，未就绪 worker 的预演获准。两种 dry-run 都未持久化预约 | [实时预算](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/webhook/eviction_hash_test.go#L89)和[锁内重验归属](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/webhook/eviction_hash_test.go#L194) |
 | **R-09** · C1 | Hash 拒绝切换有效滚动粒度及有效调度器。异常历史未被当成当前模板，有引用的 PG 保留 | [滚动粒度](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/webhook/replica_identity_test.go#L339)和[调度器](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/webhook/scheduler_test.go#L36) |
@@ -244,3 +244,75 @@ R-13 的专项对 Index、Hash 分别建立一个组，每组有两份 decode en
 - **Index 有两个可观察的修正。** 仅丢 Ready 时不再高报可用组数，Pod UID 不变。驱逐预演与 Hash 一样不再落地预约。24 项 Index 对照一致不能外推为每一条旧路径都没有变化。
 - **仍需留意的旧边界。** 同名重建只要任一侧为 Hash，旧驱逐预约不会改绑。Index → Index 仍保留旧实现对非 controller 预约的重绑行为，旧 ConfigMap 后续回收可能带走新预约。[生命周期](lifecycle.md)单列了这个例外。账号检查覆盖标准部署和其他身份的拒绝，没有把 Chart 与控制器改用自定义账号部署。
 - **证据范围。** 项目 E2E 和专项使用小型容器，验证控制面。没有逐项执行外部 rollout-runner 整个历史目录，没有在真实 GPU、生产模型或 T1–T3 规模下压测。写回执丢失、漏 watch 和精确队列竞争使用 Go 注入验证。
+
+## 8. 029 设计修订：复现、推演和待验收场景
+
+第 7 节描述 `1e8a1a24` 通过了哪些检查。之后的白盒检视在同一实现上又确认了八个现象。七个出自状态机设计，一个是单点边界条件（有退出资格、本轮却退不掉的组得不到修复）。对应规则见[本轮份额](rollout.md#13-发布中的本轮份额)、[创建被明确拒绝](rollout.md#32-创建被明确拒绝)、[C5](constraints.md#c5--原地更新期间冻结多大范围)和[命运划分](state-machine.md)。这些规则只改了设计，尚未实现。
+
+### 在现有实现上复现到的现象
+
+单节点 Kind，Kubernetes v1.35.0，默认调度器，未装 Volcano，控制器镜像由 `1e8a1a24` 构建。协调扩容、原地更新期间扩缩和上述边界问题没有在集群上复现，只用 Go 探针在 `1e8a1a24` 上确认（假客户端）。探针和输出随任务记录保存，没有提交到本仓库。
+
+| 做法 | 观察到什么 |
+| --- | --- |
+| 发布一个起不来的新版后扩 3→5 | 新增两份都是新版，可用数停在 2 |
+| 接着缩 5→3 | 没有任何动作 |
+| 接着删掉剩余老版 | 全部重建成新版，可用数 0。回退模板后恢复为 3 |
+| 协调发布中 decode 新版起不来，删掉老 prefill | prefill 持续为 0 |
+| 配额 4，一次提交 prefill 2→1、decode 2→3 | 60 秒无变化，反复报 `HashReconcileFailed`。分两次先缩后扩则成功 |
+| 配额 3，U=1、S=1，发布一个正常的新版 | 60 秒没有推进。改为 S=0 后完成 |
+
+### 份额规则的穷举推演
+
+对单个版本池做有限状态穷举：N≤5，15 组 U/S/P，最多 3 个随机事件。脚本随任务记录保存，没有提交到本仓库。表中“15 组里几组”指有多少组 U/S/P 能走到这种停滞。
+
+| 场景 | 只按终点份额 | 029 规则 |
+| --- | --- | --- |
+| 健康发布，无事件 | | 步骤与左列相同 |
+| 控制器动作跌破下限或超出 N+S | 没有 | 没有 |
+| 新版起不来或部分起来，叠加丢失、扩缩、换主、再发布、抖动 | 可用数可降到 0，缩容可卡住 | 未发现违例 |
+| 新版健康，同上事件 | 未发现违例 | 未发现违例 |
+| 新版实例就绪后永久损坏（不含故障重建） | 最差比下限少 5 | 最差少 3 |
+| 新版部分起来且老版永久损坏，缩容卡住 | 15 组里 14 组 | 15 组里 9 组 |
+| 稳定版本身是坏的、用发布修复、新版也起不来，缩容卡住 | 15 组里 12 组 | 15 组里 4 组 |
+| 同上但新版健康，不收敛 | 15 组里 6 组 | 15 组里 6 组 |
+| 配额等于 N，新版健康 | 未建模 | 只有 U=0 不收敛 |
+
+没有建模：发布中途改分区、实例部分创建及清理、不确定写入、定时器时长、原地更新、故障重建、依赖、协调、多池、哪些组被修复。命运划分、原地更新冻结范围，以及被拒后半成品清理和重试节奏，没有推演证据。
+
+### 实现 029 时要补的验收
+
+逐项核对 UID 和事件顺序，不能只看最终数量。“单测”指规划器与假客户端测试，能注入确定的故障和时序。标“Kind”的行还要在真实集群上复放。
+
+| 固定输入 | 应看到 | 层级 |
+| --- | --- | --- |
+| N=4、U=1、P=0，3A+1B!，丢一份 A | 补 A，不建第二份 B | 单测、Kind |
+| 同上但新版正常就绪，2A+2B 时扩到 6（U=0、S=1） | 新增两份是 A，之后再换成 B | 单测、Kind |
+| N 从 5 缩到 3，2A+3B!，U=1 | 退两份 B!，A 不动 | 单测、Kind |
+| N=4，4A!，发 B 修复 | 逐份换成 B | 单测 |
+| N=4、P=0，2A+2B 全就绪，丢一份 B | U=0 时补 A，U=1 时补 B | 单测 |
+| 健康发布，无扩缩和丢失 | 动作序列与 `1e8a1a24` 逐步一致 | 单测、Kind |
+| 新版反复在就绪和未就绪间切换 | 控制器动作不让可用数低于下限 | 单测 |
+| 配额等于 N，U=1、S=1 | 借用位置被拒后先退后建，发布完成 | 单测、Kind |
+| 准入 webhook 拒绝新模板（400），S=1，随后放开 | 老版补回后不再反复下线，缩容照常；放开后自行继续 | 单测、Kind |
+| 同上但 S=0 | 补回后停住，放开后不自行继续；改目标、分区、副本数或 U/S 后再试 | 单测 |
+| 上一行停住期间切主 | 最多再试一次先退后建 | 单测 |
+| A 的创建也被拒 | B 不占 A 的本轮份额，缩容照常 | 单测 |
+| 队列关闭，新老两版都被拒 | 不新建，删除和缩容照常，status 写明原因 | 单测 |
+| 创建返回 409、429、5xx 或超时 | 不按明确拒绝处理，走写请求状态机 | 单测 |
+| 多节点实例建到一半被拒 | 清掉半成品后才用 A 补 | 单测、Kind |
+| 给已有实例补 rank 被拒，随后切主 | 幸存成员保留 | 单测 |
+| 发布到一半改发 C | 只按 A、C 分配，新版就绪前 A 不让位 | 单测 |
+| N=4、P=2、U=0、S=1，停在 2A+2B，B 反复抖动，之后 P 改到 0 | B 恢复后回到 2A+2B（退掉一份多出的健康 A，不一定是借来的那份），改 P 后能走完 | 单测 |
+| 卡在 `abb`（N=2、P=1、U=0、S=1）后 P 改到 0 | 退一份 b，补 a，停在 `aab`，原 a 的 UID 保留 | 单测、Kind |
+| 同上的 `aBb` 现场 | 放行不退任何实例 | 单测 |
+| 上两行在放行前切主 | 有紧邻上一代的等待证据时结果相同，没有则保持等待 | 单测 |
+| 健康的 `AABB`（U=0、S=1），P 从 2 提到 4 | 保留 S，先建 A 再退 B，回到 4A | 单测 |
+| 协调发布中下游新版起不来，删老版下游实例或扩下游 Role | 用 A 补足，不停在 0 | 单测、Kind |
+| F 调 D，`maxSkew=10%`，F 有一份起不来的借位 B，F 从 3 扩到 4 | A 借位建出，F 回到四份就绪；调高 P 的健康回滚仍受偏差上限限制 | 单测、Kind |
+| 协调发布中放行或回滚时借来的 A | 依赖检查照常，缺依赖时不建 | 单测 |
+| 原地更新到坏镜像时缩容、扩没打补丁的 Role、扩打补丁的 Role | 前两项照常，第三项等补丁结束 | 单测、Kind |
+| 上一行缩掉了打过补丁的成员，随后切主 | 补丁按剩余成员收尾，不重建被缩掉的成员 | 单测 |
+| 换版当前执行不了（U=S=0，或 B 被拒且先退已停），旧组缺员 | 旧组照常补员 | 单测 |
+| 发布中升级控制器或切主 | 首轮不因新规则删除健康实例 | 单测、Kind |
+| Index 模式全部回归用例 | 行为不变 | 单测 |

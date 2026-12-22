@@ -40,8 +40,8 @@
 | 本轮需要决定的事 | 取值规则 |
 | --- | --- |
 | 补一个 rank | 延用该实例的已应用布局；已提交原地操作按目的版 B 补。rank 对应新 UID，不改变幸存者 |
-| `ServingGroupRollingUpdate` 保留组扩充实例 | 组内所有实例共享该组唯一的已应用组历史（无跨模式混版），新增实例沿用该组历史；若父组获判 `FATE_DISPENSABLE` 或正处于 `Patch(I)`（[约束 C5](constraints.md#c5--原地更新期间冻结多大范围)），不发起子扩充 |
-| `RoleRollingUpdate` 保留组扩充实例 | 各 Role 池独立按自身 `D[A], D[B]` 缺口决定新实例历史，彼此互不借用；不从任意首个 Pod 推断整组历史 |
+| `ServingGroupRollingUpdate` 保留组扩充实例 | 组内所有实例共享该组唯一的已应用组历史（无跨模式混版），新增实例沿用该组历史；若父组获判 `FATE_DISPENSABLE`，或扩充的正是 `Patch(I)` 中打补丁的 Role（[约束 C5](constraints.md#c5--原地更新期间冻结多大范围)），不发起子扩充 |
+| `RoleRollingUpdate` 保留组扩充实例 | 各 Role 池独立按自身的[本轮份额](rollout.md#13-发布中的本轮份额)缺口决定新实例历史（029；`1e8a1a24` 按终点份额 D），彼此互不借用；不从任意首个 Pod 推断整组历史 |
 | 异常存量历史矛盾 | 若绕过准入导致 SG 模式下同一组内出现不等价成员历史，按身份/历史矛盾隔离（`Guard`）并禁用整组 InPlace，不凭 LIST 顺序猜测模板 |
 
 ## 2. 跨重启的恢复边界
@@ -129,16 +129,16 @@
 
 ## 4. 创建、更新和恢复
 
-- **创建。** 发起前在内存登记父身份、目标历史、确定名和占用。整组或实例只计一次。看到实体后由实物替代预约。创建失败或被最新目标淘汰时，停止未发请求并核清已发结果。只剩无用辅助物时直接清理，不必先补出一个无用 Pod。已有部分 Pod 的实例按 W 和预算处理。
+- **创建。** 发起前在内存登记父身份、目标历史、确定名和占用。整组或实例只计一次。看到实体后由实物替代预约。创建失败或被最新目标淘汰时，停止未发请求并核清已发结果。只剩无用辅助物时直接清理，不必先补出一个无用 Pod。已有部分 Pod 的实例按 W 和预算处理。CREATE 返回 400、403 或 422 时，按[数量章 3.2](rollout.md#32-创建被明确拒绝)只阻塞该池的该版本，其他动作继续（029 设计修订）。
 - **请求超时。** 同一进程收到 2xx 仍需观察效果。超时保留占用，重试沿用确定名，AlreadyExists 先核对 owner、身份、rank 和版本。单次 404 或本地超时不能证明早先请求未生效。失租即停发。重启后先同步缓存和实时复核，无实物证据时不重放旧请求。已发出的 CREATE 仍可能晚到，短时出现额外副本。重算后停止新增并按盈余、依赖和可用预算收敛，不直接强删。
-- **原地更新。** 依靠[已有 Pod 更新注解](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/inplace/state.go#L62-L111)、真实容器状态、历史和原 UID 判断。可确定目的版时按[原地规则](rollout.md)续办。只剩互相矛盾的版本时隔离范围，不凭缺员强制覆盖。若记录随全部成员消失，按当前配额补缺。
-- **缺员时先看父组命运再决定是否补员。** 按 Phase 2 命运划分（[内部状态机](state-machine.md)），当父组获判 `FATE_EXITING` 或 `FATE_DISPENSABLE`（已具备直接安全退出条件，含 `U > 0 && S > 0` 场景）时，跳过未发起的旧版子扩缩与非依赖关键局部补员，按原有调量或滚动规则推进。若父组获判 `FATE_RETAINED`，按原策略修复必要成员，沿用实际应用的历史。若目标为零的过渡版仍是调用者的最后一个必要依赖，可按策略局部补员。策略只允许整单元重建又不能安全退出时，报告依赖阻塞，保留现有成员，不新建整份过渡版。既有退出、未知 CREATE 和已提交 Patch 先按原操作核清。不得因目标为零跳过退出预算或把未决请求当作已取消。
-- 只在原单位被确认受损时走恢复。外部真实删除不等 grace。None 仅补真实缺员。RoleRecreate 删该实例全部原成员。ServingGroupRecreate 删整 g。局部修复用已应用布局，完整滚动单元退出后按最新配额选版。按[现有顺序](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/model_serving_controller.go#L430-L456)沿用 [UnexpectedRestart](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/inplace/state.go#L212-L245)。InPlace 中先识别 Failed 与意外重启，再判断更新完成。普通路径先认 Ready，再对 Failed 或意外重启启动宽限。Pending 时 init 重试、已成功退出的 init 遗留计数和原地换镜像的预期重启不能触发恢复。纯 NotReady 只扣健康。−1 或 None 不主动清失败 Pod，0 立即评估，正数从本进程首次连续观察计时，恢复 Ready 取消，换主重新计时。到期重新核 UID、健康、策略及原地状态，不在定时回调中删。
+- **原地更新。** 依靠[已有 Pod 更新注解](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/inplace/state.go#L62-L111)、真实容器状态、历史和原 UID 判断。可确定目的版时按[原地规则](rollout.md)续办。只剩互相矛盾的版本时隔离范围，不凭缺员强制覆盖。若记录随全部成员消失，按当前[本轮份额](rollout.md#13-发布中的本轮份额)补缺。
+- **缺员时先看父组命运再决定是否补员。** 按 Phase 2 命运划分（[内部状态机](state-machine.md)），当父组获判 `FATE_EXITING` 或 `FATE_DISPENSABLE`（已具备直接安全退出条件且本轮换版确实能退到，含 `U > 0 && S > 0` 场景）时，跳过未发起的旧版子扩缩与非依赖关键局部补员，按原有调量或滚动规则推进。若父组获判 `FATE_RETAINED`（含新版建不出来、这一轮退不掉的旧组），按原策略修复必要成员，沿用实际应用的历史。若目标为零的过渡版仍是调用者的最后一个必要依赖，可按策略局部补员。策略只允许整单元重建又不能安全退出时，报告依赖阻塞，保留现有成员，不新建整份过渡版。既有退出、未知 CREATE 和已提交 Patch 先按原操作核清。不得因目标为零跳过退出预算或把未决请求当作已取消。
+- 只在原单位被确认受损时走恢复。外部真实删除不等 grace。None 仅补真实缺员。RoleRecreate 删该实例全部原成员。ServingGroupRecreate 删整 g。局部修复用已应用布局，完整滚动单元退出后按最新[本轮份额](rollout.md#13-发布中的本轮份额)选版。按[现有顺序](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/model_serving_controller.go#L430-L456)沿用 [UnexpectedRestart](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/inplace/state.go#L212-L245)。InPlace 中先识别 Failed 与意外重启，再判断更新完成。普通路径先认 Ready，再对 Failed 或意外重启启动宽限。Pending 时 init 重试、已成功退出的 init 遗留计数和原地换镜像的预期重启不能触发恢复。纯 NotReady 只扣健康。−1 或 None 不主动清失败 Pod，0 立即评估，正数从本进程首次连续观察计时，恢复 Ready 取消，换主重新计时。到期重新核 UID、健康、策略及原地状态，不在定时回调中删。
 
 ### 4.1 以整次原地操作为单位计时（受[约束 C5](constraints.md#c5--原地更新期间冻结多大范围)简化）
 
 1. 首次 PATCH 前核准范围、源 UID、目的历史和健康预算。首个成功写入的 `modelserving.volcano.sh/inplace-update-state` 确立承诺。操作键取 MS UID、g、原 `groupUpdate` 所指范围（组或具体 r）和目的历史。每个原成员沿用同一 `startedAt`，更换策略或目标不改变键。旧记录时间不同取存活有效记录最早值，互斥目的版报冲突。按该起点和当前有效 `progressDeadlineSeconds` 计算期限。故障宽限另算，切主不得把原地开始时间改成接管时间。
-2. 按已承诺版的成员布局和原作用域数量判断缺口，按范围聚合补丁、容器镜像和重启证据。**按[简化约束 C5](constraints.md)，当单元 `u` 处于 `Patch(I)` 期间，冻结 `u` 内部的子 Role 扩缩**（同一 MS 下其他未在原地更新的组照常自由扩缩）。组级记录保留各 Role 数量、版本和起点。每笔补丁绑定当时的 UID 和资源版本，跨轮按现存成员重算。退出才需要一个只减不增的 UID 集合。组内因局部故障恢复产生的新实例、无原地注解的替代 Pod 也参加完成检查。成员未齐时不能因剩余成员全成功而清空原标记。分批结清时保留至少一个有效标记至全范围核实，最后一个写入前重查。成功只说明本次操作完成，退出 `Patch` 后下一轮立即按最新 Role 副本数正常扩缩，晋升另验最新目标。
+2. 按已承诺版的成员布局和原作用域数量判断缺口，按范围聚合补丁、容器镜像和重启证据。**按[简化约束 C5](constraints.md#c5--原地更新期间冻结多大范围)，当单元 `u` 处于 `Patch(I)` 期间，只暂缓给 `u` 中正在打补丁的 Role 加成员。** 缩容随时执行，缩掉的原成员从记录移除、不重建，之后按缩过的数量判断缺口。`u` 的其他 Role 和其他组照常扩缩（029 设计修订，`1e8a1a24` 仍冻结整个单元内部的扩缩）。组级记录保留各 Role 数量、版本和起点。每笔补丁绑定当时的 UID 和资源版本，跨轮按现存成员重算。退出才需要一个只减不增的 UID 集合。组内因局部故障恢复产生的新实例、无原地注解的替代 Pod 也参加完成检查。成员未齐时不能因剩余成员全成功而清空原标记。分批结清时保留至少一个有效标记至全范围核实，最后一个写入前重查。成功只说明本次操作完成，退出 `Patch` 后下一轮立即按最新 Role 副本数补上暂缓的扩容，晋升另验最新目标。
 3. 换主按仍存活的承诺、被保护身份、目的历史的 rank 布局重新清点。原记录不包含历史副本数，不反推已消失的实例 ID。未标且仍为旧版的成员（且 B 仍为目标所需）须重新核验身份、变更适用性并取得针对当前 UID 的许可才能继续 `patch_next`，已按 B 创建者只核验。无存活承诺时按普通实物归约，不继承旧期限或删除权。
 4. 用[8 规则 Patch 归约表](state-machine.md)统一处理完成、过时淘汰、故障恢复与期限。B 仍需时，原失败成员经 `fault` 走 `Repair` 处理，已删除 UID 不再触发恢复，仅替代者 Pending 且超期时走 `overdue` 报 `InPlaceRecoveryBlocked`，不循环重建。若 B 已被 C 或回退淘汰（`C[B] > D[B]`），绝不再为 B 补员或打补丁：未满足退出安全门时经 `hold_obsolete` 让出根机去建 C；满足 Gate A（`sum(R) >= N`）或 Gate B（到期/切 Recreate 且通过独立预算/依赖/G 核验，**适用于 `None / -1`**）时经 `exit_obsolete` 走 `Scale / Roll` 退出。若所有原成员消失，转入普通缺口处理。
 

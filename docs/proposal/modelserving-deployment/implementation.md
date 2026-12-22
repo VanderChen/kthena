@@ -6,6 +6,13 @@
 
 [实施前的函数草图](https://github.com/VanderChen/kthena/blob/505f9a865627424f78a31e3b8eeebad9353c271d/docs/proposal/modelserving-deployment/implementation.md)记录了拆分意图。本文保留原来的切片和难点编号，改用实际符号和调用顺序。`Q0–Q3` 表示四个处理范围，`Phase 1–3` 表示一次决策的先后顺序，`Slice 1–4` 表示代码评审的拆分方法。三组编号没有一一对应关系。
 
+> **029 设计修订**　本章描述 `1e8a1a24` 的代码。下面四处与修订后的设计不一致，需要另行实现。
+>
+> - [quota](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_plan.go#L78-L87) 只给终点份额。发布中的创建、补缺和健康退出要改用[本轮份额](rollout.md#13-发布中的本轮份额)，晋升和停点仍用终点份额。
+> - 被明确拒绝的创建现在按整轮错误返回。要改为[只阻塞被拒的那一种](rollout.md#32-创建被明确拒绝)。
+> - 组级 Patch 现在冻结单元内全部子级扩缩。要收窄到[打补丁的 Role 不加成员](constraints.md#c5--原地更新期间冻结多大范围)。
+> - `classifyFates` 要把本轮退不掉的旧组留在[保留组](state-machine.md)。
+
 ### 审完整功能，还是复查某一条缺陷
 
 独立 PR 的代码线只有两个提交。[检视报告](https://github.com/VanderChen/kthena/blob/d4e0f15493e26aed0550c7558b0eb918a935bae0/docs/proposal/modelserving-deploy-review.md)从 027 分出，描述当时的风险和修复建议。设计文档单独维护。用设计分支直接和开发分支做文件比较，会把提案文档的差异混入代码评审。

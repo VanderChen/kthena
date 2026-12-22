@@ -8,7 +8,7 @@
 
 | 在问什么 | 查哪张表 | 本例的读法 |
 | --- | --- | --- |
-| g1 当前能做什么 | Unit，逐组或逐实例 | `Scan × change → Patch`。冻结 g1 内部数量，镜像未切完 |
+| g1 当前能做什么 | Unit，逐组或逐实例 | `Scan × change → Patch`。g1 中正在打补丁的 Role 暂缓扩容，镜像未切完 |
 | 这个 MS 本轮允许哪类业务写 | Root，整个 MS | g1 只等待，g2 有独立缺口。`Observe × size → Scale` |
 | 给 g2 的请求是否已经生效 | Write，单次写 | `New × submit → Sent`，收到成功响应后进入 `Accepted`。尚需核对实物 |
 | 用户看到什么 | [Public](states.md)，整个 MS | 还有未完的版本工作，`update → UpdateInProgress`。这次扩容不会结束发布 |
@@ -123,7 +123,7 @@ Q0 只用第 2.1 节的分派表。选中 Hash 后，控制器使用根、单元
 | 2 | fence | 缓存未同步、全局身份或操作状态不可信 | 零业务写，等待同步或报告原因并重查。有局部冲突只锁关联范围 |
 | 3 | meta | 需要绑定目标历史、调整 `/scale` 代表或提交分量的稳定引用 | 在代码中历史绑定单独成批，代表调整走 Bind，分量晋升可提前发布。同步插件在非空且不绑定历史的批次中执行，没有独立的插件候选 |
 | 4 | resume | 严格限于不可逆或在途 API 写的收尾：合法 Pod 删除标记（`S_marked`）续删、已核实 `tail` 清理、`Patch.finish` 结清、B 仍需时按当前成员重算的剩余补丁（`Patch.patch_next`）、有效 `G` 兑现或 `Doubt` 到期复核 | 只续办原范围或核销已提交结果。单纯等待不占本类；`Patch` 故障走 `repair`，过时 `I[B]` 淘汰走 `size`/`roll`。连续续办遵守下述让出规则 |
-| 5 | size | 有可执行的显式调量、净增、缩零、纯超量缩容、过时 `I[B]` 清零/缩容，或新组初建 | 仅在 `FATE_RETAINED` 保留组上生成子扩缩（`Patch` 中按[约束 C5](constraints.md#c5--原地更新期间冻结多大范围)冻结该单元内部子 Role 扩缩），先补缺再减净多余，禁止同轮启动新的主动换版；纯扩缩与滚动预算 `U/S` 解耦（[约束 C4](constraints.md#c4--调整规模以后哪种动作失去了预算)） |
+| 5 | size | 有可执行的显式调量、净增、缩零、纯超量缩容、过时 `I[B]` 清零/缩容，或新组初建 | 仅在 `FATE_RETAINED` 保留组上生成子扩缩（`Patch` 中按[约束 C5](constraints.md#c5--原地更新期间冻结多大范围)只暂缓扩容正在打补丁的 Role，缩容照常），先补缺再减净多余，禁止同轮启动新的主动换版；纯扩缩与滚动预算 `U/S` 解耦（[约束 C4](constraints.md#c4--调整规模以后哪种动作失去了预算)） |
 | 6 | repair | 有仍需修复的已证实损坏、缺 rank、故障宽限到期、`Patch.fault` 策略允许恢复或辅助物缺失。按 Phase 2 命运划分屏蔽 `FATE_DISPENSABLE` 组的非依赖关键补员 | 只做合法故障范围的恢复。故障在分类之前就扣健康，不能被上面的 size 掩盖；不依赖滚动预算 `U/S` |
 | 7 | roll | 生效层滚动预算合法（`U > 0` 或 `S > 0`），且有合法换版、主动回滚、过时 `I[B]` 淘汰退出或滚动多余量收尾 | 用数量章顺序选原地改、先建或先退中的唯一动作，整批同类。未满足的扩容量所依赖的健康容量不得主动删除；`U=0` 且 `S=0` 时仅阻断本类并报告 `InvalidRolloutStrategy` |
 | 8 | empty | 校验通过，显式清空且无在途或残留 | 维持基线，报告 ScaledToZero |
@@ -137,14 +137,15 @@ Q0 只用第 2.1 节的分派表。选中 Hash 后，控制器使用根、单元
 
 Phase 1 已经把子层的成员和健康情况汇总到父池。现在要问“如果直接让某个父组退出，是否仍然安全”。[directVictims](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_plan.go#L193-L234) 先回答资格，[next](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_plan.go#L274-L301) 稍后再选先建或先退。即使 S>0 允许先建，仍须算出可直接退出的组。
 
-1. **计算可直接退出的集合。** 普通换版先排除保护、预约、身份冲突和未决操作。对剩余候选逐个模拟，检查版本盈余、总退出额度以及健康候选的额外健康余量。退出后若低于 N，还要有当前允许补入的版本缺口。每选一个就扣减一次，下一位使用扣减后的余额。
+1. **计算可直接退出的集合。** 普通换版先排除保护、预约、身份冲突和未决操作。对剩余候选逐个模拟，检查版本盈余（发布中按[本轮份额](rollout.md#13-发布中的本轮份额)判断）、总退出额度以及健康候选的额外健康余量。退出后若低于 N，还要有当前允许补入的版本缺口。每选一个就扣减一次，下一位使用扣减后的余额。
    - 当 N=0 时，[classifyFates](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_plan.go#L313-L327) 先把父组归入 Exiting。清零仍须通过合法性、归属与保护检查。
    - **确定的净缩量**可以让多余的坏实例退出而不再减少健康容量。例如同版三份全未就绪，N=2、P=0、S=1、U=0。没有换版工作，额外位置不生效，超额为 1。普通退出原始余额为 `0−2+1=−1`，仍能缩掉一份坏实例。不能把这条规则用于删除健康实例。
    - **过时的 Patch** 通过自己的[安全退出门](#原地更新遇到下一次发布)申请退出。只能使用已经为它单独核实的额度。不能把它的临时余额留给普通候选。
 2. **按先后顺序划分命运。** 每组只归入一类。
    - **`FATE_EXITING`** 覆盖 N=0 的组和正在 Drain、Cleanup 或 SealGuard 的组。无新子工作。首次清零可发起根级 Scale，已经承诺的退出按原范围续办。
-   - **`FATE_DISPENSABLE`** 覆盖其余已具备直接退出资格的组。屏蔽新增旧版实例和局部修复。即使本轮先建 B，也不需要先为这份 A 补员。
-   - **`FATE_RETAINED`** 是其余组。对它们继续检查子层工作，仍须通过局部守卫。若整组处于 Patch，按 [C5](constraints.md#c5--原地更新期间冻结多大范围)冻结该组内部子扩缩。
+   - **`FATE_DISPENSABLE`** 覆盖其余已具备直接退出资格、且本轮换版确实能退到的组。屏蔽新增旧版实例和局部修复。即使本轮先建 B，也不需要先为这份 A 补员。
+   - **`FATE_RETAINED`** 是其余组。对它们继续检查子层工作，仍须通过局部守卫。若整组处于 Patch，按 [C5](constraints.md#c5--原地更新期间冻结多大范围)只暂缓扩容正在打补丁的 Role。
+   - **有资格但这一轮退不掉的组归入 RETAINED**（029 设计修订，`1e8a1a24` 尚未实现）。判断标准是本轮换版能不能实际退到它。常见的退不到情形：B 的创建被明确拒绝且已停止先退，B 的依赖未满足，U=S=0，协调发布正在等 `maxSkew` 节奏。它们照常补员和修复。否则旧组一直缺员，既等不到替换，也没人修。缩容和清零的判定不变。
 3. **无副作用、无预支。** 命运划分是纯只读函数，不写入 API、不消耗预算、不预记 `G`。若本轮执行其他类别、核验冲突或中途目标变化，下一轮从最新快照重新划分。
 
 [前面的 R-07](#为什么同样缺员会有三种结果)给出了 N=1 的计算。多组情况下要逐个模拟扣减。例如两个旧组都满足第一次单独检查，但池中只剩一个退出额度，则只有按确定顺序排在前面的一个可被划为可淘汰。若二者各自拿初始额度判断，两个组都会跳过补员，实际只能退出一个。
@@ -214,7 +215,7 @@ Phase 1 已经把子层的成员和健康情况汇总到父池。现在要问“
 2. **B 还有没有份额？** 对过时且盈余的 B，先判断是否可安全退出。不能退出时让出执行机会。例如借用一个额外位置先建 C，无须等坏的 B 恢复。
 3. **如果还需要 B，具体少了什么？** 原成员故障、原 UID 还没打完补丁、替补已经存在但尚未就绪，分别对应不同操作。超过期限不会让一个没有原补丁的替补自动获得新的删除授权。
 
-`Patch` 中按 [C5](constraints.md#c5--原地更新期间冻结多大范围) 冻结这个单元内部的子 Role 扩缩。其他组照常检查可执行动作。`pending` 只描述本单元，不能抢走无冲突范围的扩容量。
+`Patch` 中按 [C5](constraints.md#c5--原地更新期间冻结多大范围) 只暂缓给正在打补丁的 Role 加成员。缩容随时执行，缩掉的原成员从补丁记录移除、不重建。本单元其他 Role 和其他组照常检查可执行动作（029 设计修订，`1e8a1a24` 仍冻结整个单元内部的扩缩）。`pending` 只描述本单元，不能抢走无冲突范围的扩容量。
 
 | Patch 输入 | 本轮判据 | 输出 | 核销与根类别映射 |
 | --- | --- | --- | --- |
@@ -264,6 +265,12 @@ Phase 1 已经把子层的成员和健康情况汇总到父池。现在要问“
 
 可从[请求返回值处理](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_receipts.go#L146-L169)跟到[未决请求与候选过滤](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_receipts.go#L310-L358)，再与[旧请求不能转借退出额度的测试](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_execution_test.go#L998-L1061)对照。
 
+### 创建被明确拒绝之后
+
+> **029 设计修订**　`1e8a1a24` 尚未实现。
+
+`Rejected` 只结束这一次请求。只靠它，下一轮会从同一缺口再发同一个请求，排在后面的工作一直轮不到。CREATE 返回 400、403 或 422 时，本进程另记一条 (池, 版本) 阻塞，按现有退避到期。被阻塞的创建不进入可执行动作，根照常在其余动作中选 `size / repair / roll`。阻塞同时参与本轮份额和父组命运的计算。判定、解除条件和回退顺序见[数量章 3.2](rollout.md#32-创建被明确拒绝)。
+
 ## 3. 一轮执行和组合轨迹
 
 `onFact` 和根队列公用。Q0 原子取走本批输入后执行[入口分派](design.md)。Index 在自己的分支返回。下面只展开 Hash，`facts` 为本轮输入，处理期间到达的新事实留在下一批。
@@ -279,9 +286,10 @@ hash.Reconcile(ms, facts):
     checks = validateSpec(view)                     # C4: P_eff = min(P,N); U=S=0 仅阻 Roll
     units = foldByOriginalScope(view, due)          # Phase 1: Q3→Q2→Q1→Root 自底向上纯投影
     pools = projectAllPools(units, reservations, evictions)
-    fates = classifyFates(view, pools, checks)      # Phase 2: EXITING / DISPENSABLE / RETAINED
-    actions, blockers = collect(view, pools, fates, checks)
-    symbol = reduceRoot(view, executable(actions), lastClass)
+    shares = roundShare(pools, blockedCreates)      # 发布中的本轮份额（029）
+    fates = classifyFates(view, pools, shares, checks)  # Phase 2: EXITING / DISPENSABLE / RETAINED
+    actions, blockers = collect(view, pools, shares, fates, checks)
+    symbol = reduceRoot(view, executable(actions), lastClass)  # 不含仍在退避的被拒创建
     plan = simulatePrefix(symbol, actions, fates, copy(pools))
     if plan:
         prefix = recheckOrDiscard(plan, currentUID, lease, inputs)
@@ -296,6 +304,8 @@ hash.Reconcile(ms, facts):
     return earliestWakeup(ms.uid, dirty, due, receipts, blockers)
 ```
 
+`roundShare`、`blockedCreates` 和对被拒创建的过滤来自 029 设计修订，现有代码没有。
+
 **回执与状态分离。** `registerExpectations` 只登记核准前缀。截断、超时或部分失败逐请求走第 2.4 节的写请求机。若业务写可能改变计数、引用或终点且尚未重观测，禁止用旧快照发布完成。状态冲突只触发新观察，不能重放原业务批次。根本轮不发业务写时也可报告已证实的受阻原因。针对同一 UID，所有工作态都经 next 返回 Observe。
 
 | 竞争输入 | 归约和唯一行为 |
@@ -309,7 +319,7 @@ hash.Reconcile(ms, facts):
 | 首标前看到 P 调高 | 放弃旧计划，零 DELETE。首标已成功则本进程完成原范围，再按新 P 重算 |
 | 只标记 entry，worker 未标，随即换主 | 新机 Scan 经 partial 进入 Marked，根 Resume 只续删原 entry。原 UID 消失、r 仍需保留且缺员时经 build 进入 Build，根 Repair 只补 entry |
 | 只看见两个未标记的成员，缺最后一个 worker | 无证据时 Scan 经 build 进入 Build，按历史补一个。确认当前进程见过该 worker 并因外部删除而缺员时，输入 loss，进入 Lost |
-| 唯一 Role 先退、无 PG 和 Service，此时发 C 并换主 | 没有存活成员或其他依据时按最新配额补新 g 和各 Role，不继承旧 G(B) 或旧身份。例如 P=0 时补 C，N=P=1 且 A 仍为独立基线时补 A |
+| 唯一 Role 先退、无 PG 和 Service，此时发 C 并换主 | 没有存活成员或其他依据时按最新[本轮份额](rollout.md#13-发布中的本轮份额)补新 g 和各 Role，不继承旧 G(B) 或旧身份。例如 N=1、U=1、P=0 时补 C，N=P=1 且 A 仍为独立基线时补 A |
 | 换主后仅有无引用的旧 PG | 核明后 Scan 经 tail 进入 Cleanup。先清旧 PG，再按当前净缺口决定是否创建新 g |
 | 仅 PG 和本进程的待建记录，重复 Add 到达 | 复用已知的 g 和 r，不重复申请同一份。创建类别取决于当前缺口和许可，不能由 PG 单独推断为 Resume |
 | 旧对象被同名新 UID 替换后收到旧 Delete | 原机 Gone 或 Guard，新对象独立核验。旧授权永远不能套用新 UID |
@@ -327,15 +337,15 @@ hash.Reconcile(ms, facts):
 | R-01 · 换主后只标了 entry | partial | — | resume | pending | Marked | Resume | Progressing | 同版缩量中只续删原 entry，worker 未获授权 |
 | R-02 · `/scale` 4→3 且 U=S=0，仅两组 Ready | up | — | size | pending | Ready | Scale | Progressing | 仍可处理缩量，当前可用数不足 3。健康同版收尾另见 ScalingDown |
 | R-02 · U=S=0 遇换版被阻 | up | — | wait | update | Ready | Wait | UpdateInProgress | 仅阻断 Roll 并报 InvalidRolloutStrategy，不误伤纯扩缩与状态发布 |
-| R-03 · 补丁已写入，镜像等待 | change | pending | wait | update | Patch | Wait | UpdateInProgress | 整组占 B 一份，冻结该组内子 Role 扩缩（C5），等容器或期限 |
-| R-03 · 另一组仍可扩容 | change | pending | size | update | Patch | Scale | UpdateInProgress | 仅冻结 Patch 单元本身，同 MS 其余组正常扩容 |
+| R-03 · 补丁已写入，镜像等待 | change | pending | wait | update | Patch | Wait | UpdateInProgress | 整组占 B 一份，被打补丁的 Role 暂缓扩容（C5），等容器或期限 |
+| R-03 · 另一组仍可扩容 | change | pending | size | update | Patch | Scale | UpdateInProgress | 只暂缓被打补丁的 Role，同组其他 Role 和其余组照常扩缩 |
 | R-03 · B 仍需，原成员到期可恢复 | change | fault | repair | update | Patch | Repair | UpdateInProgress | `fault` 映射至真实 `Repair`（不冒充 Resume），仅按策略恢复受损实例 |
 | R-03 · 替代 B 未就绪且仍需 B | change | overdue | wait | update | Patch | Wait | UpdateInProgress | 仍需 B，报 InPlaceRecoveryBlocked，不沿用原期限反复删替代 UID |
 | R-03 · 已发 C，U=0、S=1 需先建 C | change | hold_obsolete | roll | update | Patch | Roll | UpdateInProgress | 过时 B 主动让出根机，由 Roll 先建 C，绝不为坏 B 继续补员或打补丁 |
 | R-03 · 已发 C 且满足退出门（含 None/−1） | change | exit_obsolete | roll | update | Patch | Roll | UpdateInProgress | 满足 Gate A（R>=N）或 Gate B（到期/切 Recreate + 独立预算），首标成功才转 T |
 | R-04 · 缺少调用方所需历史的依赖 | down | — | wait | update | Unready | Wait | UpdateInProgress | 协调分量共同晋升（C2）；缺兼容依赖闭包时拒绝不兼容启动，不挖空 |
 | R-06 · 半灰度全未就绪且 U=0、S>0 缩容 | down | — | wait | update | Unready | Wait | UpdateInProgress | 等待 Ready 或可核实的解除条件。已知等待时可调 P 至端点，取消 S 时须同时保留有效的 U |
-| R-07 · 父可退（含 U=1、S=1） | build | — | roll | update | Build | Roll | UpdateInProgress | Phase 2 判父组 `FATE_DISPENSABLE`，屏蔽旧版子扩缩，直接 Roll |
+| R-07 · 父可退（含 U=1、S=1） | build | — | roll | update | Build | Roll | UpdateInProgress | B 可创建时 Phase 2 判父组 `FATE_DISPENSABLE`，屏蔽旧版子扩缩，直接 Roll |
 | R-07 · 父仍需保留（U=0、S=1） | build | — | size | update | Build | Scale | UpdateInProgress | 主动退出额为 0，父组 `FATE_RETAINED`，先补齐再并行等就绪 |
 | R-11 · 第一组尚在冷启动 | down | — | wait | pending | Unready | Wait | Progressing | 同一冷池种子已满，第二组连前置资源都不能写 |
 | R-12 · 含休眠 Role 的在服目标全就绪 | up | — | full | ready | Ready | Full | Available | 在服正规模的目标全部完成，晋升当前版本 B。之后没有新发布时，休眠 Role 唤醒建 B |
