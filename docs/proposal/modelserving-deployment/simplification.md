@@ -25,7 +25,7 @@
 | [023 五个滚动案例](https://github.com/VanderChen/kthena/blob/25839f3be199fd2872b5f9b55a1a21a852494887/docs/proposal/modelserving-rollout-cases-2148.md)要求解释保护区故障、混合布局、扩组和灰度停点 | 所有不可用单元参与扣减。驱逐和滚动共享按历史验证成员的规则。新老组依相同配额建 Role。停点与全量晋升分开 | **部分达成**。先满足保留组的即时扩容，随后整组换版时，仍可能先建 A 再建 B。实施后要验证 webhook 与控制器对同一批实物的判断一致 |
 | [024 副本身份](https://github.com/VanderChen/kthena/blob/1ae4c3950fac1fff0b3e2bb059deefbbf83fd1e1/docs/proposal/modelserving-replica-identity.md)和 [#2439](https://github.com/volcano-sh/kthena/issues/2439)要求两层去序号、保留已预热目标副本 | SG 和同组同名 Role 都按目标数减去已有及预约数。只退盈余版本，不需要指定谁是临时副本 | **Hash 设计满足，Index 保持原状**。存量扩组也继续使用序号。严格物理上限已满时，3 → 2 → 3 仍须等退出。先选版本再选成本可能失去全局最优装箱 |
 
-这里有一个容易混淆的区别。一次启动中，若控制器确实观察到 worker 被外部删除，`RoleRecreate` 会重建实例。换主后只见同一组幸存 Pod，缺员也可能来自初次创建未完成，此时只补缺。两次输入因可用证据不同而有唯一动作。**确定性仍成立，跨进程可复现同一历史决定的保证已缩小。** 这项取舍减少了需要写入的事实，同时把潜在的成员不兼容风险留给缺员恢复场景。验收要包含应用层重新入组能力。
+同样缺一个 worker，若本任期知道这份 Role 正在创建，就只续建。换主后无法区分初建中断和离线丢员，核实缺口并排除计划内操作后统一按 `recoveryPolicy` 处理。默认 `RoleRecreate` 因而可能重建尚未完成的初建副本。省去持久化建齐记录的代价是接管时可能多一次模型冷启动。
 
 ## 2. 从基线调用点检查能删掉什么
 

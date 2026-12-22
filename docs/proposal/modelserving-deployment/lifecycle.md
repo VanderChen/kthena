@@ -15,14 +15,79 @@
 
 模板 hash 只判等价，不能标识副本。为每个新 g、r 分配 128 位 ID，编码为 DNS 安全的小写 base32。分配器按已排序的计划顺序提供新 ID，分配结果是输入。DFA 和候选选择不依赖随机分支。请求前在内存中保留 ID 和确定名称，同一请求重试沿用原 ID。重启从存活资源读取，不能从缺口反推旧 ID。兼容 [#2126 的两级身份思路](https://github.com/volcano-sh/kthena/pull/2126)，不假设该 PR 已合入。
 
-- 新子对象保留 `modelserving.volcano.sh/{name,group-name,role,role-id,entry,revision,role-template-hash}` 中适用的键，增加同前缀的 `group-instance-id`、`role-instance-id` 和显式 `rank`。PG 写 MS、组名和 g。Role Service 写 g、r 和布局引用。新 Pod 的组名、role-id 使用包含非数字前缀的短串，例如 `m-gx7k2p`、`decode-rh4q9m`，Pod 形如 `m-gx7k2p-decode-rh4q9m-0`。实际短串初始取 12 位，例中省略。Pod 上的 Volcano TaskSpecKey 注解与 role-id 一致，保留[子组的 MatchLabelKeys](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/podgroupmanager/manager.go#L637-L663)。
-- 命名函数统一服务于 Pod、PG、双 headless Service、hostname、ENTRY_ADDRESS 与清理。旧[名称校验](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/validator.go#L163-L189)按十进制宽度估算，不能直接追加长 ID。保持旧合法输入。新 group-name 与 PG 名超长时一起降为 `g-<完整组 ID>`，role-id 独立回退到 `r-<完整实例 ID>`。例如旧 55 字符 MS 名加单字母 Role 在三段单位数下恰好 63 个字符，不能再拼 12 位后缀。保留组内新增实例不能截断原组名。将超长新 Pod 名降为 `m-<完整路径的 128 位摘要>-<rank>`，为 discovery 名保留[现有短名回退](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/plugins/headless_service_plugin.go#L67-L106)。所有名称及标签独立验长。发起前检查同名对象、在途名及同组 role-id 唯一性。冲突且尚未有任何副作用时换一个 ID，有部分实体后冻结冲突范围，不重命名或接管异主。
+- 新子对象保留 `modelserving.volcano.sh/{name,group-name,role,role-id,entry,revision,role-template-hash}` 中适用的键，增加同前缀的 `group-instance-id`、`role-instance-id` 和显式 `rank`。PG 写 MS、组名和 g。Role Service 写 g、r 和布局引用。Pod 上的 Volcano TaskSpecKey 注解与 role-id 一致，保留[子组的 MatchLabelKeys](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/podgroupmanager/manager.go#L637-L663)。
 - 只解码当前 MS UID 下的 Hash 实物。核对受保护的实例 ID、组名、Role、成员布局、rank 和 owner。只见序号对象、伪造标记或不同身份指向同名资源时隔离并报告，不派生新 ID，不按旧名字修补。另一个 MS 的对象即使模板相同也不计为本池实例。
 - 插件运行后再次校验保留键。Hash 不能沿用[按数字判断资源](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/model_serving_controller.go#L2566-L2595)、从 role-id 反解角色、按[序号范围清孤儿](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/controller/auxiliary_cleanup.go#L75-L144)等所有入口。本分支的分组、日志、binpack、历史、驱逐和状态使用同一解码器。缺失、重复 rank、混 owner、混实例、矛盾历史均不给健康信用，不能按模糊前缀删除。
 
+<a id="role-sync"></a>
+
+### 1.1 内存中的 Role 如何驱动辅助资源
+
+例如同组有两份 decode，第一份的 entry 丢失，但 worker 仍在运行。补回 entry 时保留原来的两个 Service 和组内 PG；缩掉第一份时只清它的两个 Service，第二份和 PG 都不动。**entry 是服务选择的目标，不是 Service 的 owner。**
+
+沿用[内存 Role 的状态词汇](../../../pkg/model-serving-controller/datastore/store.go)，不引入 RoleInstance CR、独立控制器或持久化状态表。`r` 只标识同一组内同名 Role 的一份副本。Hash 按 `(MS UID, g, roleName, r)` 归并成员、已应用布局、受管 Service 和本任期的在途请求，不读写 Index 缓存。状态变化只产生候选动作，仍由根核验并授权，不在 Pod 删除回调中清理。
+
+| 内存 Role 状态 | 两类 headless Service 的处理 |
+| --- | --- |
+| `Creating` | 按该份已应用或已授权的新布局判断插件是否生效。有 `workerTemplate` 且插件选中时，即使 W=0，也要在首个 Pod 请求前确认两个 Service 均存在、归属和选择器正确且未终止。只建成一个时重读并补齐，不能先发 Pod |
+| `Running` | 保持同一份的名称和选择器，修复缺失或漂移的受管 Service。补 rank、原地更新或暂时不 Ready 不触发回收。新模板关闭插件不影响仍使用旧布局的副本 |
+| `Deleting` | 该份已获退出授权，停止新建成员。等待其原成员（含 Failed 和 Terminating）实际消失，核销未决创建并确认无引用后，按各自 UID 删除两个 Service。部分成功只续办剩余清理 |
+| `NotFound` | 内存未命中不是退出证据。重新清点实物；仍有成员则恢复该份的观察，只有辅助物时按第 2.2 节核验孤儿 |
+
+[Entry Service](../../../pkg/model-serving-controller/plugins/headless_service_plugin.go) 只选这一份的 entry，Discovery Service 选这一份的全部成员，均发布未就绪地址。补 entry 期间前者可以暂时没有端点，后者仍供 worker 发现。两个 Service 由 MS 直接控制；已有共享 Service 或用户指定的子域不纳入专用资源清理。EndpointSlice 由 Kubernetes 的 Service 相关控制器维护。
+
+**PG 按组而非按 Role 同步。** 使用 Volcano 且启用 PG 时，先确认本组 PG，再确保适用的 Service，最后才发对应 Pod 请求。组仍保留时，按 SCH-02…04 更新调度要求；初建重试、唯一 Role 换员造成的短暂空组都保留 PG。只有整组确认退出、最后一个 Pod 已消失、无在途创建或引用且专用 Service 清理完成，才由组级逻辑删除 PG。换主后只有 PG 的情况另按第 2.2 节处理。MS 自身删除仍走 owner GC，不承诺 GC 顺序。将来若引入 SG CR，可由它接管组级 PG 的生命周期，存量 owner 交接另议。
+
+**不随 Role 直接回收的资源。** ControllerRevision 按历史引用回收，过渡版仍有成员依赖时不能删。驱逐跟踪 ConfigMap 按 MS 管理，仅按预约协议核销条目。`/scale` 代表 entry 退出时由组重新选举，不因代表变更重建 Service。
+
+<a id="pod-naming"></a>
+
+### 1.2 用同一前缀识别同组 Pod
+
+Hash 模式统一使用 **`msName-servinggroupHash-roleHash-roleindex`**。例如 `deepseek-v3` 的同一个 SG 有两份 decode：
+
+```text
+deepseek-v3-gx7k2p4am6bt               PodGroup / group-name
+deepseek-v3-gx7k2p4am6bt-rh4q2m5v7kxa-0  第一份 entry
+deepseek-v3-gx7k2p4am6bt-rh4q2m5v7kxa-1  第一份 worker
+deepseek-v3-gx7k2p4am6bt-rb3n6w2c4jye-0  第二份 entry
+```
+
+| 字段 | 来源与变化时机 |
+| --- | --- |
+| `msName` | ModelServing 名称的可读前缀。`name` 标签保留完整名称 |
+| `servinggroupHash` | 组 ID 的短码，同组共享，整组替换时重新分配。`msName-servinggroupHash` 同时用作 `group-name` 和 PG 名 |
+| `roleHash` | 每份 Role 的独立短码，即 `role-id`。同组内跨 Role 名也必须唯一。不是模板摘要；同模板的两份副本不能共用。`role` 标签保留如 `decode` 的业务名 |
+| `roleindex` | 该份 Role 内的十进制 rank，与 `WORKER_INDEX` 一致。entry 为 0，worker 为 1…W，不是同名 Role 的副本序号 |
+
+局部补员复用原名，Pod UID 更新；保留组内整份替换只换 `roleHash`。两段短码各 12 字符，分别为 `g`、`r` 加对应完整 ID 的前 11 个 base32 字符。按 hostname 的 63 字符上限，为两个短码、三个分隔符和最多 10 位的 `roleindex` 预留空间，首次定组名时取 MS 名前最多 26 字符并去掉末尾连字符。此后不因增加 worker 或 Role 再次截短组名。
+
+Pod、hostname、双 headless Service、`ENTRY_ADDRESS` 和清理逻辑共用同一命名函数。Entry Service 与 rank 0 的 Pod 同名，Discovery Service 沿用[现有短名回退](../../../pkg/model-serving-controller/plugins/headless_service_plugin.go#L67-L106)。各名称和标签独立校验。发起前检查同名对象、在途名及同组 `role-id` 唯一性。尚无副作用时可重新分配冲突的 ID；已有部分实体时隔离冲突范围，不重命名或接管异主。
+
+[LWS](https://github.com/kubernetes-sigs/lws/blob/v1.1.0/site/content/en/docs/concepts/leaderworkerset/group-identity/_index.md) 将 Leader Pod 名和组键分开，worker 使用组主机名加序号。[RBG](https://github.com/sgl-project/rbg/blob/v0.9.0/pkg/reconciler/roleinstanceset/statelessmode/core/implement.go#L187-L190) 保留副本 ID、截短父名前缀，再[按模板拼成员编号](https://github.com/sgl-project/rbg/blob/v0.9.0/pkg/reconciler/roleinstance/utils/instance_utils.go)。这里仅比较命名，不引入对应的资源层级。
+
+未来 SG CR 可复用 `group-name` 和逻辑 g，不需再拼一个占位随机串。控制器从受保护标签和 owner UID 识别归属，不拆解 Pod 名。
+
 ## 2. 跨重启的恢复边界
 
-控制器只对能核实的事实采取行动。[#2148](https://github.com/volcano-sh/kthena/issues/2148) 中讨论的离线缺员采用退化处理。**观察到缺口可以补缺，仅凭缺口不能触发 RoleRecreate 或 ServingGroupRecreate。** 不引入新的持久化操作日志、逐成员状态表或专用的单 Pod 完成标记。
+**Hash 根据缺员前的生命周期状态判断是否触发 `recoveryPolicy`。** 这里讨论的是缺少必要 Pod，不是 Pod 尚未 Ready，也不是滚动更新的 `updateMethod: Recreate`。下面的兜底只适用于仍有成员、身份和已应用布局可核实、需要保留的那份 Role。
+
+基线有两条路径：[收到外部删除事件](../../../pkg/model-serving-controller/controller/model_serving_controller.go#L488-L534)并排除计划内删除等情况后，[按策略确定重建范围](../../../pkg/model-serving-controller/controller/model_serving_controller.go#L2402-L2436)；冷启动时 [syncAll](../../../pkg/model-serving-controller/controller/model_serving_controller.go#L841-L861) 只能列举仍在场的 Pod，[成员不齐时补建](../../../pkg/model-serving-controller/controller/model_serving_controller.go#L1623-L1631)。序号能说明缺哪个成员，不能证明它曾经创建成功。仍能观察到的 Failed Pod 则有故障证据，按 REC-02 评估，不因重启一律按缺员处理。
+
+**Index 保持基线行为。Hash 在接管时采用不同的兜底。** 不支持单个 worker 重新入组的模型需要按配置重建，即使这会让中断的初建多做一次重建。本期不增加操作日志或初始化完成标记。
+
+1. 重启或取得新任期后，等待相关 informer 同步，按 MS UID 完整清点 SG、Role 和成员。按已应用布局核对缺失 rank，发起破坏性操作前实时复查。单个 Add、未读完的分页、读失败或身份冲突均不能授权恢复。
+2. 先核清已知的创建、补建、缩量、换版和删除。计划内缺口只按原操作处理；部分标记续删造成的缺口按第 3 节补回，不在下一轮当作新故障。整组正在退出时禁止子层补建。
+3. 对剩余缺口，使用**缺员前**的内存状态。SG 正在扩容不代表已有的 Role 也在创建。不得先把缺员的 Role 改为 `Creating` 再判定。`Unknown` 仅表示接管后无法还原先前状态，不是对外 Condition，也不是普通缓存未命中。
+
+| 对应那份 Role 的先前状态 | `None` | `RoleRecreate`（默认） | `ServingGroupRecreate`（限允许的组合） |
+| --- | --- | --- | --- |
+| `Creating`，本任期确认正在创建 | 续建缺员 | 续建缺员 | 续建缺员 |
+| `Deleting` 或父组退出 | 继续删除 | 继续删除 | 继续删除 |
+| `Running`，确认意外缺员 | 补缺 | 换该份 Role | 换整组 |
+| `Unknown`，接管后确认缺员 | 补缺 | 换该份 Role | 换整组 |
+
+根按第 4 节重新核验并授权。同一范围多个缺口合并，已授权的补建或退出进入正常生命周期，后续观察不重复触发兜底。若仍在等待授权，保留原判定依据并复查缺口；成员已补齐则撤销未发的恢复动作。
 
 | 信息 | 保存位置 | 重启后做什么 |
 | --- | --- | --- |
@@ -36,8 +101,9 @@
 
 | 实际历史 | 新进程能够证明什么 | 唯一决定 |
 | --- | --- | --- |
-| 首次创建只完成了两个 Pod | worker-2 缺失 | 按原 r 和已应用布局补这个 rank |
-| 曾经建齐，worker-2 在控制器离线时被删 | 仍然只能证明 worker-2 缺失 | 同样只补这个 rank，保留两个原 UID。接受本次没有触发整组重建 |
+| 首次创建只完成了两个 Pod 就换主 | worker-2 缺失，先前状态未知 | 按配置重建整组，接受初建中断的额外成本 |
+| 曾经建齐，worker-2 在控制器离线时被删 | 仍然只能证明 worker-2 缺失 | 同样按配置重建整组，不要求收到原删除事件 |
+| 对照组，初建未换主，仍有 `Creating` 记录 | worker-2 尚未创建 | 只续建 worker-2，保留两个原 UID |
 | 对照组，当前进程已观察过原 UID，收到真实外部删除并复查仍缺员 | 已确认损失，排除了主动删除、正常缩量和同名新 UID | 按当前恢复策略处理。本例由根授权整组重建 |
 
 接管时的初始 Add、组内另一个健康实例、PG phase、缺少某个序号都不足以证明曾建齐。若已明确看到的 Pod 仍处于失败状态，按当前故障与宽限规则处理。身份冲突、历史不可解码或读失败先隔离相关范围，不能把不可信的观察当作缺口。若整个 r 消失但 g 仍存在，按所处滚动层的版本规则补一个新 r，禁止据此删除仍健康的 r。
@@ -96,4 +162,4 @@ Hash 在[重查可用性](https://github.com/volcano-sh/kthena/blob/a8e74f66063e
 
 在 [开放 Hash 创建前](identity.md)建立独立于驱逐开关的写保护，覆盖 MS 版本字段、子对象身份及内部删除和原地标记。核对受管字段的写者、原值和新值，防止模板伪造删除意图。不阻止合法外部删 Pod 或 owner GC。无法验证的标记只触发隔离和事件，不授予删除权。
 
-建议对可观察的退化恢复发去重事件，写明作用域、可用证据、保留或清理的资源与补建依据。例如 `RecoveryEvidenceMissing` 说明“只观察到缺员，按已应用版本补齐”。这不是判定曾发生故障。完全无痕的旧身份无法逐一报告。观测重启后的补缺次数、PG 重建、迟到超量和阻塞原因，不将事件用作恢复凭证。
+建议对兜底恢复发去重事件，例如 `RecoveryEvidenceMissing` 说明“接管后确认缺 rank 2，先前状态未知，按 RoleRecreate 重建该份 Role”。记录实际策略、作用域和缺员，不声称已证实外部故障。观测接管后补缺和重建次数、PG 重建、迟到超量和阻塞原因，不将事件用作恢复凭证。

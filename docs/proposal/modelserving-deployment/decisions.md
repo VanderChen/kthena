@@ -14,7 +14,8 @@
 | D02 | P 为本池稳定版份数。灰度中调高 P 主动回滚 | 看当前缺口，不能按 P 的差值机械回滚。已晋升后重发历史模板才能回到更早版本 |
 | D03 | 每个池最多两版有配额 | A → B 未结束发 C，稳定 A、当前 C 有配额。B 只作过渡容量。固定配比下保留尽可能多的同版实例 |
 | D04 | 统一入队和按 MS UID 唯一分派。Hash 根授权，分层管理子工作，一轮一类动作 | 回调只提交事实。Hash 调量优先于新滚动，续办与等待分开。Index 有自己的业务动作和状态 |
-| D05 | 跨重启允许退化，保留缺员与 PG-only 案例 | 不增加恢复日志。只按可信原 UID 标记续删。不能证明离线故障时补缺。只有更多独立需求出现后才再讨论 ServingGroup CR |
+| D05 | Hash 以先前 Role 状态区分续建和恢复 | 已知初建只补缺；接管后历史未知且确认缺员，排除计划内操作后按 recoveryPolicy 兜底。接受初建中断时可能额外重建，不增加持久化日志。Index 不变 |
+| D22 | Hash Pod 采用 `msName-servinggroupHash-roleHash-roleindex` | 同组保留组前缀，同一份 Role 的成员按 rank 区分。Role 名仅存标签，未来 SG CR 可复用组名。见 [ID-02](lifecycle.md#pod-naming) |
 
 ## 2. 逐项设计与验证入口
 
@@ -29,7 +30,7 @@
 | D12 | 是否把滚动与驱逐改成一个跨资源事务 | 保留现有驱逐预约，控制器核对可见损失并去重，停用驱逐时没有相关依赖。异主预约拒绝并重试，不清零或改绑 | 并发可能突破瞬时预算，不能宣称端到端原子性。需复测原地、驱逐、延迟 PATCH 的交错。若生产必须严格互斥，单独评审授权协议 |
 | D13 | 哪些对象继续固定身份 | LWS 适配和未透传字段的父控制器继续 Index。Hash 的外部 scale 每组选一个 entry，内置采样保留用户过滤 | 无需保留清单。固定 DNS 和序号依赖未解除的对象保持 Index。Hash 代表变更可短时缺样本。验收 OBS-05、MODE-03 和 DM-07 |
 | D14 | 灰度停点和零副本应如何报告 | 保留现有三主条件。精确灰度用 PartitionReached，零目标清空后用 ScaledToZero，不推进基线 | 默认沿用 ModelBooster 对 Available 的读取语义。若产品把 Active 用作发流依据，必须另行要求正可用数。验收 OBS-04、ModelBooster、路由和缩零拉起，不暗改下游语义 |
-| D15 | 分区导致 maxSkew 进度不可达 | 使用完整 N 的实际就绪比例，含已到停点的参与者。普通上限无法通过时明确阻塞，不自动放宽 | N=2/10、P=10%、skew=10% 的 1/6 停点可复现。仅全量尾批在规定条件下放行。见 CO 族 |
+| D15 | maxSkew 比较版本占比还是发布进度 | Hash 按本方向目标份数计算进度与启动上限，正向 N−P，反向 P。Index 保留完整 N | 两个 Role 各 2、10 份，分区和偏差均为 10% 时，Hash 可从 1、6 推进到 1、9。依赖、容量和全量尾批限制不变。见 CO-04 |
 | D16 | 大组如何避免吞掉整轮 | 同 MS 单写，独立步骤有界并发。首轮 16 个逻辑授权、64 次子写、32 次主动读作为调优起点，按批次让出 | 写上限不能保证延迟上限。验证两个拓扑、300 个空 PG、限流、批次截断和持续扩缩。没有实测前不写入 SLA |
 | D17 | 多副本交接和极迟请求怎么处理 | 开放 Hash 创建前确保单活写者。多副本必须有效选主。单副本关闭选主时部署升级必须避免新旧同时写。失租后停止发新请求，接管后缓存同步加实时重读 | 旧请求晚到仍可能暂时超量或超出损失预算。未假设一个固定静默时间可证明网络已排空。上线前验证 Chart、租约丢失、延迟请求和新旧版本回退 |
 | D18 | 发生版本与调量冲突时如何解释状态 | 动作按根机选，状态按实际目标投影。发布中可优先扩容且仍报告 UpdateInProgress。终止收尾、辅助物清理和同版缺员按[外部状态表](states.md)归约 | 需要修正基线部分主条件未互斥的路径，验收一次写入、重读冲突、条件时间和重复观测零写入 |
@@ -57,12 +58,12 @@
 | Kubernetes [Deployment 滚动](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#rolling-update-deployment)及 [rolling.go v1.37.4](https://github.com/kubernetes/kubernetes/blob/v1.37.4/pkg/controller/deployment/rolling.go#L86-L204) | 按版本容量调节，健康损失另外检查 | 这里还有非零 P、两层选择、存量 owner 和物理占用限制。不能直接套用 Deployment 的终止副本口径 |
 | Kubernetes [StatefulSet 分区](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#partitions) | 序号保护适合固定身份场景 | 保留给确有序号合同的对象。无序池中的 P 只表达数量 |
 | RBG v0.9.0 [无序差额](https://github.com/sgl-project/rbg/blob/v0.9.0/pkg/reconciler/roleinstanceset/statelessmode/sync/helper.go#L145-L153)、[回滚方向](https://github.com/sgl-project/rbg/blob/v0.9.0/pkg/reconciler/roleinstanceset/statelessmode/sync/update.go#L65-L119)、[状态](https://github.com/sgl-project/rbg/blob/v0.9.0/pkg/reconciler/roleinstanceset/statelessmode/status.go#L101-L129) | 由实际份数决定双向调整 | 本版独立定义稳定晋升条件和中间版本退出。该类比只限 RBG 无序模式 |
-| [#2148 的队列与持久化建议](https://github.com/volcano-sh/kthena/issues/2148#issuecomment-7441230474)、[长期使用 SG CR 的意见](https://github.com/volcano-sh/kthena/issues/2148#issuecomment-7504325855) | 并发、独立身份和写入成本分别评估 | 本轮采用内存层级队列和无证据补缺。单个恢复案例不足以决定新增 API |
+| [#2148 的队列与持久化建议](https://github.com/volcano-sh/kthena/issues/2148#issuecomment-7441230474)、[长期使用 SG CR 的意见](https://github.com/volcano-sh/kthena/issues/2148#issuecomment-7504325855) | 并发、独立身份和写入成本分别评估 | 本轮采用内存层级队列和接管兜底。单个恢复案例不足以决定新增 API |
 
 这些材料为选择提供参考。固定配额、过渡版和重启三者组合的保证由本设计定义，不能从其他项目的单项行为推出。
 
 ## 4. 与 runner 版本的关系
 
 - 对照基准为 runner `d62364daa5319748989dad5dc474b9ea237b4efa` 的 2.12 版。沿用编号，逐项改写序号、临时位、作用域、恢复首个补建版本及混版状态的判据。`contract.md` 与 `scenarios.md` 是双模式评审新稿，既有 55 个编号的修订预期用于 Hash，另加双路对照。字段能力以 Kthena 目标主线为界。
-- 另一个 SG CR 工作分支 `6b0af07ec21926824b0d813456985e736831d9c9` 的 2.13/2.14 增强了 HA 交接期间的丢失识别，并允许在 SG 记录实例事实。**本稿明确存在差异**。多副本升级、换主期间没有可靠丢失证据也只补缺，不要求继任者还原整个原始删除集合。此项不会更改那个分支的承诺。
+- 另一个 SG CR 工作分支 `6b0af07ec21926824b0d813456985e736831d9c9` 的 2.13/2.14 增强了 HA 交接期间的丢失识别，并允许在 SG 记录实例事实。本稿不还原整个原始删除集合。D05 是对当前缺员的新决策，不是扩大旧删除授权。
 - 工作区规范、测试、生成物和线上行为均保持原样。若后续采纳，需对上面的差异逐项确认，再同步对应 runner 的双语规范、来源清单和断言。实施不得通过放宽现有断言获得通过。

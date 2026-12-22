@@ -93,10 +93,26 @@ Progressing ── 开始版本替换 ────────────►│
 | 发 C，已换一部分，协调受阻 → 放行 → 全 C | Wait → Roll → Full | UpdateInProgress 保持，协调条件 True → False。最后 Available |
 | 分区停在 1A+2B，份数不变，只有 A 不再 Ready | Wait | Progressing，旧版修复后回到 Available |
 | 相同分区，只有一份 B 不再 Ready | Wait | UpdateInProgress，独立目标版必要 Ready 数恢复后回到 Available。若 A 和 B 已等价则按同版修复归 Progressing |
-| A 稳定时失去一个 worker，重启无证据 → 补齐 | Repair → Full | Progressing → Available，兄弟 UID 保留 |
+| A 稳定时失去一个 worker，换主后确认非计划缺口，先前状态未知 | Repair → 恢复收尾 → Full | Progressing → Available。None 保留兄弟 UID，RoleRecreate 换该份 Role，ServingGroupRecreate 换整组 |
 | 改为零 → 终止成员消失，辅助物清完 | Scale → Resume → Zero | Progressing → Available，availableReplicas=0 |
 | 已有可用状态，LIST 失败 → 恢复读取 | Wait → Observe | 沿用旧值且不推进 generation，下一次可信观察再投影 |
 | MS 被删除或同名新建 | Stop，旧 UID 机停止 | 不写 Deleted 条件。新 UID 单独初始化 |
+
+<a id="status-options"></a>
+
+### 4.1 混版和退出如何对外展示（待评审）
+
+OBS-01…05 仍是本稿契约。以下讨论只针对 Hash，不把内存 Role 状态写成恢复日志，也不改变 Index、`/scale` 或现有三个主条件的语义。
+
+| 用户看到的现象 | 候选扩展与计数单位 |
+| --- | --- |
+| 目标 3 组，实际 4 组，为什么不能再建？ | `terminatingReplicas` 按已确认整组退出且仍有 Pod 的 g 去重，是 `replicas` 的子集。仅替换一个 Role 不算整组退出 |
+| 2A + 1B + 3C 连续发布，稳定 A 和目标 C 的计数之和只有 5 | `revisionStatuses[]` 按完整应用的版本列出非退出组数和 Ready 组数，保留仍在场的过渡版 B。等价模板只归一桶，无法证明归属的不猜版本 |
+| 单组 decode 为 1A + 2B，全部 Ready，但 `currentReplicas` 和 `updatedReplicas` 都是 0 | `mixedReplicas` 按可证混版的非退出组计一次；`roleStatuses[]` 按 Role 名汇总非退出副本数、Ready 数、目标版数及目标版 Ready 数。本例 decode 分别为 3、3、2、2，不能按 Pod 数累加 |
+
+跨组汇总不能证明逐组分区达标。例如两组各需 1B，实际 2B 和 0B，总数正确但两组都未达标。若要展示灰度进度，可按 Role 补充达到配比且 Ready 的组数，不在 MS.status 枚举 g、r 或 Pod UID。字段按同一可信快照投影，列表按稳定键排序，值不变不写。实施前评估版本列表上限、写放大和旧客户端兼容性。
+
+另需评审下游是否需要独立的 `Serving` 条件。`Available=True/ScaledToZero` 仅表示清空完成，不代表能接流量；只有在明确最低服务容量和端点判据后再考虑新增条件，不直接反转现有 `Available` 含义。
 
 ## 5. Hash 的四张状态表
 

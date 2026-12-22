@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ModelServing · 调谐场景演示</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f4f6fa;color:#182941;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+button,a{font:inherit;cursor:pointer;color:inherit}
+button{border:1px solid #d8e0eb;border-radius:9px;background:white;padding:7px 13px}
+button:hover:not(:disabled){border-color:#5378c8;background:#edf3ff;color:#1a469b}
+button:disabled{opacity:.42;cursor:default}
+:focus-visible{outline:3px solid #e6992b;outline-offset:2px}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(23px,3vw,32px);letter-spacing:-.03em}
+h2{font-size:20px}h3{font-size:15px}
+small,.muted{color:#586a82;font-size:13px}
+code,.mono{font:14px/1.6 ui-monospace,monospace;overflow-wrap:anywhere}
+header{background:#12253f;color:white}
+header div,main{max-width:1320px;margin:auto;padding:22px 4%}
+header div,.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header b{color:#81e2d4;letter-spacing:.1em}
+header span{font-size:13px;color:#d0deef}
+main{display:grid;grid-template-columns:210px minmax(0,1fr);gap:30px}
+nav{display:flex;flex-direction:column;gap:5px}
+nav small{margin:13px 10px 3px;letter-spacing:.1em}
+nav button{text-align:left;background:none;border-color:transparent}
+nav button[aria-current=true],.primary{background:#204fa8;color:white;border-color:#204fa8}
+section{min-width:0}
+#intro{margin:5px 0 16px;color:#455b78}
+.panel{background:white;border:1px solid #dce3ed;border-radius:16px;padding:20px;margin-bottom:14px}
+.tag{padding:3px 10px;color:#2055a2;background:#e6efff;border-radius:7px;font-weight:600}
+.ok{background:#dbf6ec;color:#08674c}
+#steps{display:flex;gap:6px;flex-wrap:wrap;margin:16px 0}
+#steps button{font-size:13px;padding:6px 10px}
+#steps [aria-current=step]{background:#dff6f4;border-color:#259c91;color:#095d58;font-weight:700}
+#board{background-color:#f7f9fc;background-image:radial-gradient(#dce4ef 1px,transparent 1px);background-size:15px 15px;border-radius:12px;padding:18px;margin:12px 0}
+#nodes,#resources{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}
+.node{display:grid;gap:4px;flex:1 1 106px;max-width:205px;text-align:left;border-top:4px solid var(--accent);padding:11px}
+.node strong{font-size:18px;color:var(--accent)}
+.A{--accent:#516991}.B{--accent:#08796e}.C{--accent:#7141af}
+.waiting{background:#fff8e9;border-style:dashed}.leaving{background:#fff0ef;border-color:#c45348}
+.missing{background:#f2f2f2;border-style:dashed;color:#6b7280}
+.node[aria-pressed=true]{box-shadow:0 0 0 2px #2f69cf}
+#resources span{background:white;padding:3px 9px;border:1px solid #c7d5e5;border-radius:6px;font-size:13px}
+#detail{font-size:13px;margin-top:12px;color:#405674}
+.note{border-left:3px solid #15978c;padding-left:13px;margin:16px 0}
+#controls{display:flex;gap:8px;flex-wrap:wrap}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+dl{display:grid;grid-template-columns:1fr auto;margin:8px 0 0;gap:5px}
+dd{margin:0;text-align:right;font-weight:650}
+details{margin:8px 0}summary{cursor:pointer;color:#204fa8}
+footer{font-size:13px;color:#586a82;padding-bottom:16px}
+@media(max-width:800px){
+main{grid-template-columns:1fr;gap:16px;padding:14px}
+nav{flex-flow:row wrap}nav small{width:100%;margin:2px}nav button{font-size:13px;padding:4px 7px}
+.cols{grid-template-columns:1fr;gap:0}.panel,#board{padding:13px}.node{max-width:none}
+}
+</style>
+<header><div><b>KTHENA　/　ModelServing</b><span>设计提案 · 交互演示　 /　 非实时集群</span></div></header>
+<main>
+  <nav aria-label="按能力选择场景"></nav>
+  <section>
+    <div class="row"><h1 id="title"></h1><a id="source" class="muted">阅读对应提案 ↗</a></div>
+    <p id="intro"></p>
+    <div class="panel">
+      <div class="row"><h2 id="event" aria-live="polite"></h2><span id="condition" class="tag mono"></span></div>
+      <div id="steps" aria-label="选择状态快照"></div>
+      <div id="board">
+        <div class="row"><h3 id="scope"></h3><code id="target"></code></div>
+        <div id="nodes"></div>
+        <div id="resources"></div>
+        <p id="detail" aria-live="polite"></p>
+      </div>
+      <div class="note"><b id="action"></b><p id="why"></p></div>
+      <div class="row">
+        <div id="controls">
+          <button id="prev">← 上一步</button><button id="next" class="primary">下一步 →</button>
+          <button id="play">▶ 播放</button><button id="reset">重置</button>
+        </div>
+        <small id="counter"></small>
+      </div>
+    </div>
+    <div class="cols">
+      <div class="panel"><h3>ModelServing.status · 观察值</h3><dl id="status" class="mono"></dl></div>
+      <div class="panel"><h3>关键规则</h3><p id="rule"></p><p id="extra" class="muted"></p></div>
+    </div>
+    <details><summary>如何读图 · 名词与边界</summary>
+      <p>SG 是 ServingGroup。卡片上方为版本，下方为简写身份；跨步骤同一代号表示保留。N 为目标组数，P 为稳定版保留份数，S 为 maxSurge，U 为 maxUnavailable。点击卡片查看其状态。左右方向键切换快照。</p>
+      <p>除 Index 对照外均为 Hash 示例。每一步是一次关键观察，可能省略中间调谐轮次；动作指当前观察下的下一步。状态统计以组为单位，终止中的组仍计入 replicas。示例不是任意参数的调度模拟器。提案链接需与同目录 Markdown 一起使用。</p>
+    </details>
+    <footer>创建时选择 replicaIdentity，之后不可切换。切换示例不代表迁移同一个对象。　<a href="README.md">提案总览 ↗</a></footer>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+// Each token is revision + identity, optionally followed by ! (waiting), ~ (exiting) or ? (missing).
+const scenes = [
+  {
+    group:'身份与发布', title:'Index · 序号归位', source:'identity',
+    intro:'对照组：三个旧副本更新到 B。固定编号要求临时位置最终退出。',
+    rule:'省略 replicaIdentity 时沿用 Index。编号表示位置，不代表同一个 Pod UID。此例 B 共冷启动四次。',
+    frames:[
+      ['发版','A0 A1 A2','N=3 · S=1 · U=0','序号更新','先在临时位置 3 启动 B。'],
+      ['借位','A0 A1 A2 B3','N=3 · 临时位 3','序号更新','B3 已就绪，依次替换原位置上的 A。'],
+      ['归位','B0 B1 B2 B3','N=3 · 临时位 3','回收临时位','虽然四份 B 都已预热，仍要回收 B3。'],
+      ['收敛','B0 B1 B2','N=3','完成','保留编号 0、1、2。','Available']
+    ]
+  },
+  {
+    title:'Hash · 滚动更新',source:'rollout',
+    intro:'同样是 3A → 3B，观察首个新副本 u 为什么不需要再删除。',
+    rule:'Surge 只提供额外容量。等待新增副本就绪才退出健康旧版，旧 Pod 实际消失才释放容量。此例只冷启动三次。',
+    frames:[
+      ['发布 B','Aa Ab Ac','N=3 · S=1 · U=0','Roll','允许多建一组 B，最多同时占用四个位置。'],
+      ['启动 u','Aa Ab Ac Bu!','目标 3B','Wait','只有三组可用，不能先退健康 A。'],
+      ['u 就绪','Aa Ab Ac Bu','目标 3B','Roll','四组可用，可以退一组 A。'],
+      ['c 终止','Aa Ab Ac~ Bu','占用 4 / 4','Wait','c 仍占位置。不能再建 v。'],
+      ['释放位置','Aa Ab Bu','占用 3 / 4','Roll','可以建 v。后续重复相同的先建后退过程。'],
+      ['最后一轮','Aa Bu Bv Bw','目标 3B','Roll','退最后一组 A，不回收最早创建的 u。'],
+      ['完成','Bu Bv Bw','目标 3B','Full','三组 B 全量成功，稳定版本晋升到 B。','Available']
+    ]
+  },
+  {
+    title:'灰度与主动回滚',source:'rollout',
+    intro:'N=5。点击不同分区停点，比较增加 P 与减少 P 的结果。',
+    rule:'灰度中 A 的目标是 P，B 的目标是 N−P。增大 P 会补足 A；B 全量晋升之后再调 P 不会找回 A。',
+    frames:[
+      ['灰度','Aa Ab Ac Ad Ae','P=2 → 2A + 3B','Roll','只替换三份 A。'],
+      ['停点','Aa Ab Bu Bv Bw','P=2 → 2A + 3B','Partition','当前配比已满足，A 仍是稳定版本。','Available'],
+      ['调高 P','Aa Ab Bu Bv Bw','P=3 → 3A + 2B','Roll','稳定版缺一份，按预算把一份 B 换回 A。'],
+      ['回滚完成','Aa Ab Af Bu Bv','P=3 → 3A + 2B','Partition','保留两份已有 B，不回滚整个目标版本。','Available'],
+      ['放量','Aa Ab Af Bu Bv','P=0 → 5B','Roll','继续向 B 发布。'],
+      ['全量','Bu Bv Bx By Bz','P=0 → 5B','Full','B 晋升为新的稳定版本。','Available']
+    ]
+  },
+  {
+    title:'连续发布 A → B → C',source:'scenarios',
+    intro:'B 尚未全量时发布 C。稳定版本仍是 A，中间版 B 不再有目标份额。',
+    rule:'先找过量版本，再按健康和成本选择退出者。过渡版可以暂时提供容量，不必先将 B 补齐或退回 A。',
+    frames:[
+      ['调整配比','Aa Ab Ac Bu Cx Cy','P=2 → 2A + 4C','Roll','已有两份 C 都保留。B 和一份 A 过量。'],
+      ['替换 B','Aa Ab Ac Cx Cy Cz','P=2 → 2A + 4C','Roll','B 直接换成 C，还差一份 C。'],
+      ['达到分区','Aa Ab Cx Cy Cz Cw','P=2 → 2A + 4C','Partition','只替换两份，保留原有的 x、y。','Available']
+    ]
+  },
+  {
+    group:'容量与协调',title:'发布中扩容',source:'design',
+    intro:'发布过程中从 3 组扩到 5 组。已就绪的 surge 副本先抵扣新增需求。',
+    rule:'同一 MS 每轮只授权一类动作。Scale 可优先于 Roll，但对外仍报告 UpdateInProgress。',
+    frames:[
+      ['扩至 5','Aa Ab Ac Bu','N=5 · S=1 · U=0','Scale','四份已经在场，只净增一份 B。'],
+      ['净增完成','Aa Ab Ac Bu Bv','5 组可用','Roll','换版还未结束，可以借第六个位置建 B。'],
+      ['借位','Aa Ab Ac Bu Bv Bw!','6 组在场','Wait','只有五组可用，不能退出健康 A。'],
+      ['达到余量','Aa Ab Ac Bu Bv Bw','6 组可用','Roll','可退一份 A，后续按相同约束继续替换。'],
+      ['全量','Bu Bv Bw Bx By','N=5','Full','原有 u 保留，全部转为 B。','Available']
+    ]
+  },
+  {
+    title:'Role 灰度与协调',source:'states',kind:'roles',
+    intro:'放大一个 SG：prefill 已完成更新，decode 保留一份 A。每张卡片是一份 Role，不是一个组。',
+    rule:'按 Role 滚动时，组内可以混版。每组独立核对配比，不能把跨组总数当成达标证据。',
+    frames:[
+      ['等待依赖','Bp! Ad Ae Af','decode P=1','Wait','示例设置 decode 等待 prefill 就绪。协调阻塞不等于停止整个发布。','UpdateInProgress','PG · g1'],
+      ['依赖满足','Bp Ad Ae Af','decode P=1','Roll','只换两份 decode，保留 prefill 和 PG。','UpdateInProgress','PG · g1'],
+      ['混版停点','Bp Ad Bu Bv','decode 1A + 2B','Partition','全组可用，但既不是完整 A 组，也不是完整 B 组。','Available','PG · g1']
+    ]
+  },
+  {
+    group:'恢复与资源生命周期',title:'创建与服务发现',source:'lifecycle',kind:'pods',
+    intro:'启用 Volcano PG 和 headless-service 插件。展开一组中的一份 decode，包含 entry 和两个 worker。',
+    rule:'根授权后，按内存 Role 状态同步两个 Service。Entry Service 仅选 entry，Discovery Service 选所有成员。辅助物不计入副本数。',
+    frames:[
+      ['初建','', 'Role · Creating','Scale','先创建组共享的 PodGroup。','Progressing'],
+      ['PG 就绪','', 'Role · Creating','Resume','确认 PG 归属后准备两类 Service。','Progressing','PG · g1'],
+      ['部分成功','', 'Role · Creating','Resume','重读确定名称，确认并补齐 Discovery Service 后才能发 Pod 请求。','Progressing','PG · g1|Entry · s1'],
+      ['双服务就绪','', 'Role · Creating','Resume','同一任期仍有创建预期，不能把空组当作孤儿。','Progressing','PG · g1|Entry · s1|Discovery · s2'],
+      ['Pod 启动','A0! A1! A2!', 'Role · Creating','Wait','三名成员均在场，等待就绪。','Progressing','PG · g1|Entry · s1|Discovery · s2'],
+      ['可用','A0 A1 A2', 'Role · Running','Full','成员完整，组开始提供容量。','Available','PG · g1|Entry · s1|Discovery · s2']
+    ]
+  },
+  {
+    title:'重启后补建 Entry',source:'lifecycle',kind:'pods',
+    intro:'本例显式设置 recoveryPolicy: None。换主后完整清点确认 entry 缺失，两个 worker 仍在，已排除计划内操作。',
+    rule:'先前状态未知时按策略兜底。None 只补缺失 rank；默认 RoleRecreate 会重建这一份 Role，ServingGroupRecreate 则重建整组。',
+    frames:[
+      ['重启前','A0 A1 A2','entry UID · e1','Full','两类 Service 和 PG 均存在。','Available','PG · g1|Entry · s1|Discovery · s2'],
+      ['发现缺员','A0? A1 A2','缺 rank 0','Repair','Entry Service 暂无端点，Discovery 仍选中两个 worker。保留原 Service UID。','Progressing','PG · g1|Entry · s1|Discovery · s2'],
+      ['补建','A0! A1 A2','entry UID · e2','Wait','新 entry 使用原 rank，不继承旧 UID 的删除授权。','Progressing','PG · g1|Entry · s1|Discovery · s2'],
+      ['恢复','A0 A1 A2','entry UID · e2','Full','worker、PG 和两个 Service 都没有被重建。','Available','PG · g1|Entry · s1|Discovery · s2']
+    ]
+  },
+  {
+    title:'缩零与资源回收',source:'lifecycle',kind:'pods',
+    intro:'整组确认退出。观察最后一个 worker 被 finalizer 阻塞时，哪些资源必须保留。',
+    rule:'没有 Pod 不等于组已退出。清理还要核对退出依据、未决创建、引用、owner 和对象 UID。此处演示缩零，不是删除 MS。',
+    frames:[
+      ['缩零','A0 A1 A2','N=0','Scale','根授权整组退出，停止新建成员。','Progressing','PG · g1|Entry · s1|Discovery · s2'],
+      ['等待退出','A2~','Role · Deleting','Wait','最后一个 worker 仍在终止，不能回收两个 Service 或 PG。','Progressing','PG · g1|Entry · s1|Discovery · s2'],
+      ['成员已清','', 'N=0','Resume','核销未决写，确认无引用后按 UID 清理专用 Service。','Progressing','PG · g1|Entry · s1|Discovery · s2'],
+      ['清理组','', 'N=0','Resume','组已退出且专用 Service 已消失，核验后删除 PG。','Progressing','PG · g1'],
+      ['清空','', 'availableReplicas=0','Zero','ScaledToZero 表示目标已收敛，不代表可以接流量，也不晋升版本。','Available']
+    ]
+  }
+];
+let current = 1, step = 0, timer;
+const nav = document.querySelector('nav');
+function add(parent,tag,text) {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  parent.append(el);
+  return el;
+}
+const menu = scenes.map((scene,i) => {
+  if (scene.group) add(nav,'small',scene.group);
+  const button = add(nav,'button',scene.title);
+  button.onclick = () => { current=i; move(0); };
+  return button;
+});
+function stop() {
+  clearInterval(timer);
+  timer = null;
+  $('play').textContent = '▶ 播放';
+}
+function move(index) {
+  stop();
+  step = Math.max(0,Math.min(index,scenes[current].frames.length-1));
+  render();
+}
+function render() {
+  const s = scenes[current], frames = s.frames;
+  const [event,tokens,target,action,why,condition='UpdateInProgress',resources=''] = frames[step];
+  const last = step === frames.length-1;
+  const pods = s.kind==='pods', roles = s.kind==='roles';
+  menu.forEach((b,i)=>b.setAttribute('aria-current',String(i===current)));
+  $('title').textContent=s.title;
+  $('source').href=s.source+'.md';
+  $('intro').textContent=s.intro;
+  $('event').textContent=event;
+  $('condition').textContent=condition;
+  $('condition').classList.toggle('ok',condition==='Available');
+  $('target').textContent=target;
+  $('scope').textContent=pods?'SG g1 / decode · Pod':roles?'SG g1 / Role 副本':'ModelServing / ServingGroup';
+  $('rule').textContent=s.rule;
+  $('action').textContent='本轮动作 · '+action;
+  $('why').textContent=why;
+  $('counter').textContent=`快照 ${step+1} / ${frames.length}`;
+  $('prev').disabled=step===0;
+  $('next').disabled=last;
+  for(const id of ['steps','nodes','resources','status']) $(id).replaceChildren();
+  frames.forEach(([title],i)=>{
+    const b=add($('steps'),'button',`${i+1} ${title}`);
+    if(i===step) b.setAttribute('aria-current','step');
+    b.onclick=()=>move(i);
+  });
+  const units=tokens.split(' ').filter(Boolean);
+  $('detail').textContent=units.length?'点击卡片查看身份与计数。':'没有 Pod 实体，辅助资源单独观察。';
+  if(!units.length) add($('nodes'),'small','当前无 Pod');
+  const states={'!':['启动中','waiting'],'~':['终止中','leaving'],'?':['缺失','missing']};
+  units.forEach(([version,id,flag])=>{
+    const [label,style]=states[flag]||['已就绪',''];
+    const name=pods?(id==='0'?'Entry':'Worker '+id):roles?(id==='p'?'Prefill':'Decode')+' · '+id:'SG · '+id;
+    const b=add($('nodes'),'button','');
+    b.className=`node ${version} ${style}`;
+    b.setAttribute('aria-pressed','false');
+    add(b,'strong',version+' 版');
+    add(b,'b',name);
+    add(b,'small',label);
+    b.onclick=()=>{
+      for(const node of $('nodes').children) node.setAttribute('aria-pressed',String(node===b));
+      const info=flag==='?'?'仅示意缺口，不计实体':flag==='~'?'仍占物理位置，不计可用':flag==='!'?'已在场，尚不可用':'该单元已就绪';
+      $('detail').textContent=`${name} · ${version} 版 · ${info}。`+(pods||roles?'整组可用需全部必要成员就绪。':'');
+    };
+  });
+  for(const item of resources.split('|').filter(Boolean)) add($('resources'),'span',item);
+  const present=units.filter(v=>!v.endsWith('?'));
+  const ready=present.filter(v=>v.length===2);
+  const single=pods||roles;
+  const stats={
+    replicas:single?Number(present.length>0):present.length,
+    availableReplicas:single?Number(ready.length===3+(roles?1:0)):ready.length
+  };
+  if(roles) Object.assign(stats,{currentReplicas:0,updatedReplicas:0});
+  for(const [name,value] of Object.entries(stats)){
+    add($('status'),'dt',name);
+    add($('status'),'dd',value);
+  }
+  $('extra').textContent=roles?'混版扩展字段仍待评审，不作为已发布 API。':pods?'图中 g1、s1、s2 为辅助资源身份简写。':'在场版本分布（含终止）：'+['A','B','C'].map(v=>[v,present.filter(t=>t[0]===v).length]).filter(([,n])=>n).map(([v,n])=>n+v).join(' + ');
+  if(last) stop();
+}
+$('prev').onclick=()=>move(step-1);
+$('next').onclick=()=>move(step+1);
+$('reset').onclick=()=>move(0);
+$('play').onclick=()=>{
+  if(timer) return stop();
+  if(step===scenes[current].frames.length-1) move(0);
+  $('play').textContent='Ⅱ 暂停';
+  timer=setInterval(()=>{step++;render();},3500);
+};
+document.addEventListener('keydown',e=>{
+  if(e.altKey||e.ctrlKey||e.metaKey) return;
+  if(e.key==='ArrowLeft') move(step-1);
+  if(e.key==='ArrowRight') move(step+1);
+});
+render();
+</script>
+</html>

@@ -64,7 +64,7 @@
 | CO-01 沿用 | 对象、`roles`、`maxSkew`、`dependencies[].role/dependsOn` | 默认无协调。仅 Role 模式可配。省略或空 roles 选全部，至少两个已定义且不重复的 Role。maxSkew 必填，仅 1%…100% 整百分比。依赖两端都须参与，拒绝重复记录、重复边、自环和环。对象存在性和策略创建后不变，集合与映射重排允许 |
 | CO-02 沿用 | [共同名义分区](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/utils/coordination_partition.go) | 参与者必须存在共同占比 q。显式百分比固定 q，整数要求 `ceil(q×N)=P`，N=0 时 P 必须解析为 0 且不作分母。N=3 的整数 1 与 N=5 的 20% 可共存。旧不一致对象可做无关更新，参与者改模板、规模或分区时重新校验 |
 | CO-03 沿用 | [依赖容量准入](https://github.com/volcano-sh/kthena/blob/a8e74f66063ed0e679f0800dc69d3023e9d26a83/pkg/model-serving-controller/webhook/role_coordination_validator.go) | 更新时检查变化的依赖能否在保留必要旧调用路径的同时建立目标容量。状态落后或协调条件仍在进行时，修改依赖规模或分区须满足 `max(P,1)<N`。因而提升到 P=N 可能被拒，不能靠临时 surge 绕过 |
-| CO-04 修订 | 启动与偏差 | 每组、每个切入方向独立计算。参与且该方向有变化的正规模 Role 含停点者，进度为完整 Ready 的切入版数除以 N，上限 1。多个参与者时，普通换版启动上限为 `min(N,ceil((最慢进度+maxSkew)×N))`。含借 S 创建、原地更新和先退待补，兑现不重复扣。实际净增长和同版补缺仍验依赖与容量。超前只停发，不杀回 |
+| CO-04 修订 | 启动与偏差 | Hash 每组、每方向独立计算。正向 d=N−P，反向 d=P。仅模板有变化且 d>0 的参与者比较 `min(Ready,d)/d`。多个参与者时普通累计启动上限为 `min(d,ceil((最慢进度+maxSkew)×d))`，扣除已启动和先退待补，兑现不重复扣。超前只停发。净增长和同版补缺仍验依赖与容量。Index 保留全 N 口径，实施时须同步区分两种模式的 [API 字段说明](../../../pkg/apis/workload/v1alpha1/model_serving_types.go#L380-L385) |
 | CO-05 修订 | 调用路径与阻塞 | 根调用者首次启动切入版前，依赖闭包各有匹配的 Ready 容量。内部节点可并行。最后一个旧依赖退出前，核清仍在场、创建或修复中的调用者。仅[全量尾批](rollout.md)规定的双版、全 P=0 等条件成立时允许一次上游例外。无合法动作就报告具体阻塞，不能擅自放宽阈值 |
 
 ## ID · 身份与发现
@@ -72,7 +72,7 @@
 | 编号 | 接口 | 契约 |
 | --- | --- | --- |
 | ID-01 修订 | `modelserving.volcano.sh/` 标签 | 保留适用的 name、group-name、role、role-id、entry、revision、role-template-hash。新建加 group-instance-id、role-instance-id、rank。组 g 和实例 r 使用各自的 128 位 ID。换组换 g 和 r，保留组只换实例时沿用组名和 g、换 r。局部补员保留可证的 g、r、rank，Pod UID 更新 |
-| ID-02 沿用与修订 | 地址和成员 | entry rank=0，worker rank=1…W，WORKER_INDEX 等于 rank，GROUP_SIZE=W+1。仅实例内有序。Hash 身份缺失时禁止从数字旧名推导。整份替换可改变名字、DNS 和 PG UID。新名过长按[短名与摘要规则](lifecycle.md)处理，禁止截断原组名或接管异主资源 |
+| ID-02 沿用与修订 | 地址和成员 | Hash Pod 名为 `msName-servinggroupHash-roleHash-roleindex`。roleindex 等于 rank 和 WORKER_INDEX，entry 为 0，worker 为 1…W，GROUP_SIZE=W+1。按[命名规则](lifecycle.md#pod-naming)在定组名时预留后缀空间。保留组内替换一份 Role 不改变组名和 PG。禁止从名称推导归属或接管异主资源 |
 | ID-03 新增 | 权限与冲突 | 开放 Hash 前独立保护版本引用、子对象身份、原地和删除标记。模板、插件或未经授权客户端不得写入内部意图。保护启用前的同名注解不能自动获信。异主、混代、重复 rank 或矛盾历史均不获健康信用，隔离受影响范围。不阻止正常外部删除和 owner GC |
 
 ## REC · 故障与重启
@@ -82,7 +82,7 @@
 | REC-01 沿用 | `spec.recoveryPolicy` | 已确认的外部丢失立即处理。默认 RoleRecreate 换受损实例，ServingGroupRecreate 换整组，None 仅补缺。仍需保留的局部成员按实际应用历史恢复，整个滚动单元退出后按当前配额选版。已获准安全退出者无需先补齐 |
 | REC-02 沿用 | `spec.template.restartGracePeriodSeconds` | 默认 0 立即评估，正数从本进程首次连续观察故障起计，Ready 取消，换主重计。−1 持续容忍失败，低于 −1 拒绝。普通路径先认 Ready，再检查 Failed 或意外重启。原地更新先排查异常。纯 NotReady、Pending 的 init 重试、成功 init 的旧重启数和预期换镜像重启不触发重建。None 不主动删失败 Pod |
 | REC-03 新增 | `workload.kthena.io/deletion-scope` 与 `deletion-target` | scope 为 Role 或 ServingGroup，target 绑定 MS UID、范围、实例和原 Pod UID。首标明确拒绝就重算，回执未知先锁定核查，首标成功后本进程冻结原集合，标齐核实后才删。换主仅续删有可信标记的原 UID，即使改为 None 或调高 P。未标兄弟和同名新 UID 均不继承授权 |
-| REC-04 修订 | 离线缺员 | 若仅见 entry、rank 1，已应用布局还需要 rank 2，无其他证据时只补 rank 2。初建未完与停机期间丢失同样处理，即便配置整组恢复。若当前进程确认外部删除且复查仍缺，执行 REC-01。整个 r 消失、g 仍有证据时补新 r |
+| REC-04 修订 | Hash 缺员与接管 | 计划内操作优先。已知 Creating 续建，Deleting 续删。Running 意外缺员，或重启、换主后先前状态未知且完整清点确认缺员，按 REC-01 处理。未同步、读取失败或归属不明不能触发兜底。整个 r 消失、g 仍有证据时按缺口补新 r。Index 不变 |
 | REC-05 修订 | 只剩 PG 或专用 Service | 本进程已预约初建或正在替换唯一 r 时保留 g 和 PG。换主失去保留证据后，核对 owner、原 UID、终止成员、在途和引用，确认无用后先清专用 Service 再清 PG，按缺口补新 g。原组 Pod 在而 PG 丢失则核实后按原组名补 PG。读失败时不清孤儿 |
 | REC-06 修订 | 超时与换主 | 同进程用确定名核对未知请求，不因一次 404 释放占用。重启只从实物和可信证据重算，不重放内存批次。旧请求迟到可能暂超上限、偏差或损失预算，先停止新增不安全动作，再按当前目标收敛。禁止把控制器自身删除和旧 UID 事件再算作外部故障 |
 
